@@ -10,22 +10,38 @@ OpenRTOSAL the library declares its hooks with one shape and stays RTOS-free; th
 application picks the RTOS by handing it the adapters. [OpenWiFiLink](https://github.com/thesourcebuild/OpenWiFiLink)
 uses it this way.
 
-## The shape
+## The three functions
+
+Every adapter gives you the same three functions, named after its RTOS
+(`rtosal_freertos_lock`, `rtosal_zephyr_wait`, ...):
+
+| Call | What it does | Returns |
+|---|---|---|
+| `rtosal_<rtos>_lock(mutex, true)` | locks the mutex, waiting as long as needed | `true` once locked |
+| `rtosal_<rtos>_lock(mutex, false)` | unlocks it | `true` once unlocked |
+| `rtosal_<rtos>_wake(object)` | wakes the task that sleeps in `rtosal_<rtos>_wait()` | nothing; it never waits |
+| `rtosal_<rtos>_wait(object, ms)` | sleeps until woken, or until `ms` have passed | `true` if woken, `false` if the time ran out |
+
+- **The lock is one function for both directions** (the second argument says lock or
+  unlock), because a library takes it as one hook. It returns `false` only for a NULL handle
+  or an RTOS error. Never call it from an interrupt.
+- **The wake** is what you hand to a library that sees events, such as a Wi-Fi driver, so it
+  can wake your task. Which context may call it (a task, an interrupt) is in the table
+  below.
+- **The wait** is for your own task. On FreeRTOS and CMSIS-RTOS2 it takes no object: it
+  waits on the calling task's own notification or flag. Milliseconds are rounded up to
+  ticks, at least one, so `wait(0)` still sleeps a tick instead of spinning.
+
+**Why this fits any library:** a library declares its lock and wake hooks with these two
+types (`rtosal.h` names them):
 
 ```c
-bool lock(void *arg, bool take);   /* take true: wait until held; false: give back.
-                                       True when done; false for a NULL handle or an RTOS error.
-                                       Never from an interrupt. */
-void wake(void *arg);              /* signal the waiting task: returns at once, never blocks */
-bool wait(<object>, uint32_t ms);  /* block until a wake or ms: true when woken */
+typedef bool (*rtosal_lock_fn_t)(void *arg, bool take);  /* the lock */
+typedef void (*rtosal_wake_fn_t)(void *arg);             /* the wake */
 ```
 
-`rtosal.h` names the first two `rtosal_lock_fn_t` and `rtosal_wake_fn_t`. A library that
-declares its hooks with the same types (`bool (*)(void *, bool)`, `void (*)(void *)`) takes
-every adapter without a cast, in C and C++. The argument comes first. The lock returns
-`bool`, not an enum, so any library can turn `false` into its own error. The wait rounds
-milliseconds up to ticks (in 64 bits, at least one, so 0 never spins; clamped below the
-RTOS's "forever").
+Every adapter then passes in directly, with no cast, in C and C++. The lock returns a plain
+`bool` rather than an error enum, so each library can turn `false` into its own error code.
 
 ## Adapters
 
@@ -141,7 +157,7 @@ Pico W and ESP-IDF builds.
 ## Adding an RTOS
 
 1. `src/rtosal_<name>.h` / `.c`, including `rtosal.h` and the RTOS's own headers only.
-2. The three parts with the shape above: the lock waits as long as it takes, returns `false`
+2. The three functions above, with the same names and arguments: the lock waits as long as it takes, returns `false`
    for NULL and for an RTOS error, and is never taken from an interrupt; the wake returns at
    once; the wait rounds up and never spins.
 3. A usage block in the header, a row in the table, the INTERFACE library in
