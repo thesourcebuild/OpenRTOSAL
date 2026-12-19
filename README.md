@@ -56,9 +56,32 @@ for (;;)                                         /* the task that waits */
 }
 ```
 
-A library that tries the lock when it is set (OpenWiFiLink's `owlink_set_lock()` does) is
-called from a task with the kernel running. On ThreadX that rules out
-`tx_application_define()`, where `tx_mutex_get()` with `TX_WAIT_FOREVER` fails.
+**Hand the lock to the library from a running task.** Some libraries test the lock once
+when you give it to them: OpenWiFiLink's `owlink_set_lock()` locks and unlocks it straight
+away, so a NULL or broken mutex shows up at once instead of later. An RTOS only lets a
+running task wait on a mutex, so make that call from the task that will use the library,
+after the kernel has started. Creating the mutex can happen anywhere.
+
+On ThreadX this matters most: the usual setup function, `tx_application_define()`, runs
+before any thread exists, and there `tx_mutex_get()` with `TX_WAIT_FOREVER` fails
+(`TX_WAIT_ERROR`). So the test lock fails, `owlink_set_lock()` returns false, and no lock is
+set. Create the mutex there, and hand it over in the thread:
+
+```c
+void tx_application_define(void *first_unused_memory)
+{
+  tx_mutex_create(&s_mutex, "wifi", TX_NO_INHERIT);        /* creating is fine here */
+  tx_semaphore_create(&s_wake, "wifi wake", 0);
+  tx_thread_create(&s_wifi_thread, "wifi", wifi_thread, 0, /* ... */);
+}
+
+static void wifi_thread(ULONG arg)                         /* a running thread */
+{
+  owlink_init(&wifi, &port, NULL, SSID, PASSWORD);
+  owlink_set_lock(&wifi, rtosal_threadx_lock, &s_mutex);   /* here, not above */
+  /* ... the polling loop ... */
+}
+```
 
 ## Building
 
