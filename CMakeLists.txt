@@ -124,5 +124,17 @@ if(RTOSAL_BUILD_TESTS)
     endif()
     add_test(NAME test_rtosal_threads COMMAND test_rtosal_threads)
     set_tests_properties(test_rtosal_threads PROPERTIES TIMEOUT 120)
+
+    # The headers in C++: the helpers' objects pass to the waits and the hook types without a
+    # cast. Compiled, never linked. Only here is C++ needed (a project that adds OpenRTOSAL
+    # isn't asked for a C++ compiler).
+    enable_language(CXX)
+    add_library(rtosal_cxx_headers OBJECT tests/cxx_headers.cpp)
+    target_include_directories(rtosal_cxx_headers PRIVATE ${CMAKE_CURRENT_LIST_DIR}/src)
+    if(MSVC)
+      target_compile_options(rtosal_cxx_headers PRIVATE /W4 /WX)
+    else()
+      target_compile_options(rtosal_cxx_headers PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    endif()
   endif()
 endif()

@@ -5,6 +5,7 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include <string.h>
 #include "rtosal_cmsis.h"
 
 bool rtosal_cmsis_lock(void *mutex, bool take)
@@ -53,4 +54,53 @@ bool rtosal_cmsis_wait(uint32_t ms)
 
   /* An error (osFlagsErrorTimeout included) has the top bit set. */
   return (flags & osFlagsError) == 0U;
+}
+
+osMutexId_t rtosal_cmsis_mutex_init(void *cb_mem, uint32_t cb_size)
+{
+  osMutexAttr_t attr;
+  osMutexId_t mutex = NULL;
+
+  if (cb_mem != NULL)
+  {
+    (void)memset(&attr, 0, sizeof(attr));
+    attr.attr_bits = osMutexPrioInherit;
+    attr.cb_mem = cb_mem;
+    attr.cb_size = cb_size;
+    mutex = osMutexNew(&attr);
+  }
+
+  return mutex;
+}
+
+bool rtosal_cmsis_mutex_deinit(osMutexId_t mutex)
+{
+  bool done = false;
+
+  if (mutex != NULL)
+  {
+    done = (osMutexDelete(mutex) == osOK);
+  }
+
+  return done;
+}
+
+osMutexId_t rtosal_cmsis_mutex_create(void)
+{
+  osMutexAttr_t attr;
+
+  (void)memset(&attr, 0, sizeof(attr));
+  attr.attr_bits = osMutexPrioInherit;
+
+  return osMutexNew(&attr);
+}
+
+bool rtosal_cmsis_mutex_delete(osMutexId_t mutex)
+{
+  return rtosal_cmsis_mutex_deinit(mutex);
+}
+
+osThreadId_t rtosal_cmsis_wake_self(void)
+{
+  return osThreadGetId();
 }

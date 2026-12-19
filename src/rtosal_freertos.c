@@ -67,3 +67,68 @@ bool rtosal_freertos_wait(uint32_t ms)
 
   return ulTaskNotifyTakeIndexed(RTOSAL_FREERTOS_NOTIFY_INDEX, pdTRUE, (TickType_t)ticks) != 0U;
 }
+
+#if RTOSAL_FREERTOS_HAS_MUTEX_INIT
+SemaphoreHandle_t rtosal_freertos_mutex_init(rtosal_freertos_mutex_t *storage)
+{
+  SemaphoreHandle_t mutex = NULL;
+
+  if (storage != NULL)
+  {
+    mutex = xSemaphoreCreateMutexStatic(storage);
+  }
+
+  return mutex;
+}
+
+bool rtosal_freertos_mutex_deinit(SemaphoreHandle_t mutex)
+{
+  bool done = false;
+
+  if (mutex != NULL)
+  {
+    vSemaphoreDelete(mutex); /* a static one: nothing to free */
+    done = true;
+  }
+
+  return done;
+}
+#endif
+
+#if RTOSAL_FREERTOS_HAS_MUTEX_CREATE
+SemaphoreHandle_t rtosal_freertos_mutex_create(void)
+{
+  return xSemaphoreCreateMutex();
+}
+
+bool rtosal_freertos_mutex_delete(SemaphoreHandle_t mutex)
+{
+  bool done = false;
+
+  if (mutex != NULL)
+  {
+    vSemaphoreDelete(mutex);
+    done = true;
+  }
+
+  return done;
+}
+#endif
+
+#if RTOSAL_FREERTOS_HAS_WAKE_SELF
+TaskHandle_t rtosal_freertos_wake_self(void)
+{
+  TaskHandle_t self = NULL;
+  bool started = true;
+
+#if (INCLUDE_xTaskGetSchedulerState == 1) || (configUSE_TIMERS == 1)
+  started = (xTaskGetSchedulerState() != taskSCHEDULER_NOT_STARTED);
+#endif
+  if (started)
+  {
+    self = xTaskGetCurrentTaskHandle();
+  }
+
+  return self;
+}
+#endif

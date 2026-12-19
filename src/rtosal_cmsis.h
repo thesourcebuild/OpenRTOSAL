@@ -1,16 +1,20 @@
 /**
  * @file rtosal_cmsis.h
- * @brief OpenRTOSAL on CMSIS-RTOS2 (RTX5, or any RTOS with a CMSIS-RTOS2 layer): a mutex as
- *        the lock, a thread flag as the wake, and its wait.
+ * @brief OpenRTOSAL on CMSIS-RTOS2 (RTX5, CMSIS-FreeRTOS, Zephyr's layer, ...): a mutex as
+ *        the lock, a thread flag as the wake, its wait, and helpers that create the mutex.
  *
  * Build: CMake links rtosal_cmsis; elsewhere add rtosal_cmsis.c and src/ to the build.
  *
- * Usage, in the thread that waits:
+ * Usage, in the thread that waits, once the kernel runs:
  *
- *   osMutexId_t mutex = osMutexNew(NULL);    // static: an osMutexAttr_t with cb_mem
+ *   osMutexId_t mutex = rtosal_cmsis_mutex_create();     // or _init() in your memory
+ *   osThreadId_t self = rtosal_cmsis_wake_self();
  *
- *   owlink_set_lock(&wifi, rtosal_cmsis_lock, mutex);           // a library's lock hook
- *   <library>_set_wake(rtosal_cmsis_wake, osThreadGetId());
+ *   owlink_set_lock(&wifi, rtosal_cmsis_lock, mutex);    // a library's lock hook
+ *   if (self != NULL)                                     // NULL: no early wake, only the time
+ *   {
+ *     <library>_set_wake(rtosal_cmsis_wake, self);
+ *   }
  *   for (;;)
  *   {
  *     if (rtosal_cmsis_wait(owlink_poll(&wifi)))
@@ -19,12 +23,24 @@
  *     }
  *   }
  *
- * The wake sets the thread flag RTOSAL_CMSIS_WAKE_FLAG (0x1 by default; a build-wide
- * definition picks another) on the waiting thread. osThreadFlagsSet() is allowed from an
- * interrupt, so the one wake serves both contexts.
+ * Creating the mutex: rtosal_cmsis_mutex_create() from the RTOS's memory, or
+ * rtosal_cmsis_mutex_init(cb_mem, cb_size) in yours. The control block's size belongs to
+ * the implementation and must fit: exactly osRtxMutexCbSize on CMSIS-RTX (it refuses any
+ * other), at least sizeof(StaticSemaphore_t) on CMSIS-FreeRTOS, at least
+ * sizeof(struct cmsis_rtos_mutex_cb) on Zephyr's layer (<zephyr/portability/cmsis_types.h>).
+ * A NULL cb_mem gives NULL (osMutexNew() would otherwise allocate silently). Both ask for
+ * priority inheritance (osMutexPrioInherit), never for a recursive mutex, and give NULL on
+ * failure. Init an object once; deinit or delete it only when no thread holds it and after
+ * the library has let go of it; delete only what create returned.
  *
- * A library that tries the lock when it is set is called from a thread with the kernel
- * running.
+ * The wake sets the thread flag RTOSAL_CMSIS_WAKE_FLAG (0x1 by default; a build-wide
+ * definition picks another) on the waiting thread. rtosal_cmsis_wake_self() gives the calling
+ * thread's id (osThreadGetId()): call it in the thread that waits. It makes no kernel-state
+ * check (not every CMSIS-RTOS2 layer implements osKernelGetState()). osThreadFlagsSet() is
+ * allowed from an interrupt, so the one wake serves both contexts.
+ *
+ * A library that tests the lock when it is given one is handed it from a thread with the
+ * kernel running.
  *
  * SPDX-License-Identifier: MIT
  */
@@ -52,9 +68,24 @@ bool rtosal_cmsis_lock(void *mutex, bool take);
  *  thread or an interrupt. */
 void rtosal_cmsis_wake(void *thread);
 
-/** Block the calling thread until a wake or @p ms (rounded up to kernel ticks, at least
- *  one): true when woken. */
+/** Sleep until a wake or @p ms (rounded up to kernel ticks, at least one): true when woken. */
 bool rtosal_cmsis_wait(uint32_t ms);
+
+/** A mutex whose control block is @p cb_mem, @p cb_size bytes (the size the implementation
+ *  asks for, above); NULL for a NULL @p cb_mem or on failure. */
+osMutexId_t rtosal_cmsis_mutex_init(void *cb_mem, uint32_t cb_size);
+
+/** End a mutex made by rtosal_cmsis_mutex_init(): true when osMutexDelete() is osOK. */
+bool rtosal_cmsis_mutex_deinit(osMutexId_t mutex);
+
+/** A mutex from the RTOS's memory; NULL on failure. */
+osMutexId_t rtosal_cmsis_mutex_create(void);
+
+/** End a mutex made by rtosal_cmsis_mutex_create(): true when osMutexDelete() is osOK. */
+bool rtosal_cmsis_mutex_delete(osMutexId_t mutex);
+
+/** The calling thread's id, the wake's object: call it in the thread that waits. */
+osThreadId_t rtosal_cmsis_wake_self(void);
 
 #ifdef __cplusplus
 }

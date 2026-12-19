@@ -12,6 +12,10 @@
  * R06 a wake from another thread ends a long wait early.
  * R07 a NULL handle: the lock is false (take and give), the wake does nothing, the wait is
  *     false.
+ * R08 every creation helper of the adapter: init, a lock and an unlock, deinit; create, the
+ *     same, delete; the wake object's helpers with a wake and a wait; NULL storage gives NULL.
+ *
+ * R01-R07 run on objects the helpers made; R01 runs a second time on a mutex from the heap.
  *
  * SPDX-License-Identifier: MIT
  */
@@ -32,6 +36,18 @@
 #include "rtosal_pthread.h"
 #endif
 
+/* Built with ThreadSanitizer? (GCC defines __SANITIZE_THREAD__; Clang has the feature.) */
+#if defined(__SANITIZE_THREAD__)
+#define RTOSAL_TEST_TSAN 1
+#elif defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+#define RTOSAL_TEST_TSAN 1
+#endif
+#endif
+#ifndef RTOSAL_TEST_TSAN
+#define RTOSAL_TEST_TSAN 0
+#endif
+
 #define THREADS 4
 #define ADDS 20000
 
@@ -50,7 +66,7 @@ typedef struct
 } test_thread_t;
 
 #if defined(_WIN32)
-static SRWLOCK s_lock = SRWLOCK_INIT;
+static rtosal_win32_mutex_t s_lock_storage;
 static HANDLE s_wake;
 
 static uint64_t host_us(void)
@@ -89,16 +105,29 @@ static void thread_join(test_thread_t *t)
 /* The adapter as the lock hook type every adapter matches (no cast). */
 static const rtosal_lock_fn_t s_lock_fn = rtosal_win32_lock;
 
-static void *lock_object(void)
+static void *static_lock(void)
 {
-  return &s_lock;
+  return rtosal_win32_mutex_init(&s_lock_storage);
+}
+
+static void *create_lock(void)
+{
+  return rtosal_win32_mutex_create();
+}
+
+static bool delete_lock(void *lock_object)
+{
+  return rtosal_win32_mutex_delete((rtosal_win32_mutex_t *)lock_object);
 }
 
 static bool wake_init(void)
 {
-  s_wake = CreateEventW(NULL, FALSE, FALSE, NULL); /* auto-reset */
+  s_wake = rtosal_win32_wake_create();
   return s_wake != NULL;
 }
+
+/* R08 for Win32. */
+static void helpers_r08(void);
 
 static void adapter_wake(void)
 {
@@ -123,8 +152,9 @@ static void null_wake(void)
   s_wake_fn(NULL);
 }
 #else
-static pthread_mutex_t s_lock = PTHREAD_MUTEX_INITIALIZER;
-static rtosal_pthread_wake_t s_wake;
+static rtosal_pthread_mutex_t s_lock_storage;
+static rtosal_pthread_wake_t s_wake_storage;
+static rtosal_pthread_wake_t *s_wake;
 
 static uint64_t host_us(void)
 {
@@ -162,25 +192,39 @@ static void thread_join(test_thread_t *t)
 /* The adapter as the lock hook type every adapter matches (no cast). */
 static const rtosal_lock_fn_t s_lock_fn = rtosal_pthread_lock;
 
-static void *lock_object(void)
+static void *static_lock(void)
 {
-  return &s_lock;
+  return rtosal_pthread_mutex_init(&s_lock_storage);
+}
+
+static void *create_lock(void)
+{
+  return rtosal_pthread_mutex_create();
+}
+
+static bool delete_lock(void *lock_object)
+{
+  return rtosal_pthread_mutex_delete((rtosal_pthread_mutex_t *)lock_object);
 }
 
 static bool wake_init(void)
 {
-  return rtosal_pthread_wake_init(&s_wake);
+  s_wake = rtosal_pthread_wake_init(&s_wake_storage);
+  return s_wake != NULL;
 }
 
 static void adapter_wake(void)
 {
-  rtosal_pthread_wake(&s_wake);
+  rtosal_pthread_wake(s_wake);
 }
 
 static bool adapter_wait(uint32_t ms)
 {
-  return rtosal_pthread_wait(&s_wake, ms);
+  return rtosal_pthread_wait(s_wake, ms);
 }
+
+/* R08 for pthreads. */
+static void helpers_r08(void);
 
 static bool null_wait(uint32_t ms)
 {
@@ -215,9 +259,16 @@ static void check(bool ok, const char *what, int line)
 
 #define CHECK(cond) check((cond), #cond, (int)__LINE__)
 
-/* R01's shared state: the counter and the false returns, both under the lock. */
+/* R01's lock (made by a helper) and shared state: the counter and the false returns, both
+ * under the lock. */
+static void *s_lock_object;
 static long s_counter;
 static int s_lock_false;
+
+static void *lock_object(void)
+{
+  return s_lock_object;
+}
 
 static void adder(void)
 {
@@ -240,13 +291,17 @@ static void adder(void)
   }
 }
 
-static void test_R01_lock_excludes(void)
+static void test_R01_lock_excludes(void *lock, const char *which)
 {
   test_thread_t threads[THREADS];
   int started = 0;
   int i;
 
-  printf("R01 the lock excludes\n");
+  printf("R01 the lock excludes (%s)\n", which);
+  s_lock_object = lock;
+  s_counter = 0;
+  s_lock_false = 0;
+  CHECK(lock != NULL);
   for (i = 0; i < THREADS; i++)
   {
     threads[i].fn = adder;
@@ -333,18 +388,91 @@ static void test_R07_null_handles(void)
   CHECK(!null_wait(10U));
 }
 
+#if defined(_WIN32)
+static void helpers_r08(void)
+{
+  rtosal_win32_mutex_t storage;
+  rtosal_win32_mutex_t *lock;
+  HANDLE wake;
+
+  printf("R08 the creation helpers\n");
+  lock = rtosal_win32_mutex_init(&storage);
+  CHECK(lock == &storage);
+  CHECK(s_lock_fn(lock, true) && s_lock_fn(lock, false));
+  CHECK(rtosal_win32_mutex_deinit(lock));
+  lock = rtosal_win32_mutex_create();
+  CHECK(lock != NULL);
+  CHECK(s_lock_fn(lock, true) && s_lock_fn(lock, false));
+  CHECK(rtosal_win32_mutex_delete(lock));
+  wake = rtosal_win32_wake_create();
+  CHECK(wake != NULL);
+  rtosal_win32_wake(wake);
+  CHECK(rtosal_win32_wait(wake, 1000U));
+  CHECK(rtosal_win32_wake_delete(wake));
+  CHECK(rtosal_win32_mutex_init(NULL) == NULL);
+  CHECK(!rtosal_win32_mutex_deinit(NULL));
+  CHECK(!rtosal_win32_mutex_delete(NULL));
+  CHECK(!rtosal_win32_wake_delete(NULL));
+}
+#else
+static void helpers_r08(void)
+{
+  rtosal_pthread_mutex_t storage;
+  rtosal_pthread_wake_t wake_storage;
+  rtosal_pthread_mutex_t *lock;
+  rtosal_pthread_wake_t *wake;
+
+  printf("R08 the creation helpers\n");
+  lock = rtosal_pthread_mutex_init(&storage);
+  CHECK(lock == &storage);
+  CHECK(s_lock_fn(lock, true) && s_lock_fn(lock, false));
+#if !RTOSAL_TEST_TSAN
+  /* Error-checking: an unlock of a mutex not held fails (POSIX defines it for this type;
+   * ThreadSanitizer reports it all the same, so not under TSan). */
+  CHECK(!s_lock_fn(lock, false));
+#endif
+  CHECK(rtosal_pthread_mutex_deinit(lock));
+  lock = rtosal_pthread_mutex_create();
+  CHECK(lock != NULL);
+  CHECK(s_lock_fn(lock, true) && s_lock_fn(lock, false));
+  CHECK(rtosal_pthread_mutex_delete(lock));
+  wake = rtosal_pthread_wake_init(&wake_storage);
+  CHECK(wake == &wake_storage);
+  rtosal_pthread_wake(wake);
+  CHECK(rtosal_pthread_wait(wake, 1000U));
+  CHECK(rtosal_pthread_wake_deinit(wake));
+  wake = rtosal_pthread_wake_create();
+  CHECK(wake != NULL);
+  rtosal_pthread_wake(wake);
+  CHECK(rtosal_pthread_wait(wake, 1000U));
+  CHECK(rtosal_pthread_wake_delete(wake));
+  CHECK(rtosal_pthread_mutex_init(NULL) == NULL);
+  CHECK(rtosal_pthread_wake_init(NULL) == NULL);
+  CHECK(!rtosal_pthread_mutex_deinit(NULL));
+  CHECK(!rtosal_pthread_mutex_delete(NULL));
+  CHECK(!rtosal_pthread_wake_deinit(NULL));
+  CHECK(!rtosal_pthread_wake_delete(NULL));
+}
+#endif
+
 int main(void)
 {
+  void *heap_lock;
+
   printf("OpenRTOSAL threaded tests (%s)\n", RTOSAL_VERSION);
   if (!wake_init())
   {
     printf("  FAIL: the wake object\n");
     return 1;
   }
-  test_R01_lock_excludes();
+  test_R01_lock_excludes(static_lock(), "a mutex in our memory");
+  heap_lock = create_lock();
+  test_R01_lock_excludes(heap_lock, "a mutex from the heap");
+  CHECK(delete_lock(heap_lock));
   test_R02_to_R05_wake_and_wait();
   test_R06_wake_from_another_thread();
   test_R07_null_handles();
+  helpers_r08();
   printf("%d checks, %d failures\n", s_checks, s_failures);
   return (s_failures == 0) ? 0 : 1;
 }

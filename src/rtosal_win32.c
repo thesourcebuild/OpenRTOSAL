@@ -5,6 +5,7 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include <stdlib.h>
 #include "rtosal_win32.h"
 
 bool rtosal_win32_lock(void *lock_object, bool take)
@@ -55,4 +56,56 @@ bool rtosal_win32_wait(HANDLE event, uint32_t ms)
   }
 
   return woken;
+}
+
+rtosal_win32_mutex_t *rtosal_win32_mutex_init(rtosal_win32_mutex_t *storage)
+{
+  if (storage != NULL)
+  {
+    InitializeSRWLock(storage);
+  }
+
+  return storage;
+}
+
+/* Not const, though it only checks for NULL: the same signature as every adapter's deinit. */
+/* cppcheck-suppress constParameterPointer */
+bool rtosal_win32_mutex_deinit(rtosal_win32_mutex_t *lock_object)
+{
+  return lock_object != NULL; /* an SRW lock needs nothing to end */
+}
+
+rtosal_win32_mutex_t *rtosal_win32_mutex_create(void)
+{
+  return rtosal_win32_mutex_init((rtosal_win32_mutex_t *)malloc(sizeof(rtosal_win32_mutex_t)));
+}
+
+bool rtosal_win32_mutex_delete(rtosal_win32_mutex_t *lock_object)
+{
+  bool done = false;
+
+  if (lock_object != NULL)
+  {
+    free(lock_object);
+    done = true;
+  }
+
+  return done;
+}
+
+HANDLE rtosal_win32_wake_create(void)
+{
+  return CreateEventW(NULL, FALSE, FALSE, NULL); /* auto-reset, not signalled */
+}
+
+bool rtosal_win32_wake_delete(HANDLE event)
+{
+  bool done = false;
+
+  if (event != NULL)
+  {
+    done = (CloseHandle(event) != 0);
+  }
+
+  return done;
 }

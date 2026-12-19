@@ -1,32 +1,43 @@
 /**
  * @file rtosal.h
- * @brief OpenRTOSAL: small RTOS adapters for a library's lock and wake hooks. The contract
- *        every adapter keeps, and the two hook types.
+ * @brief OpenRTOSAL: small RTOS adapters for a library's lock and wake hooks. What every
+ *        adapter gives, and the two hook types.
  *
- * A library that may be used from several tasks takes a lock hook; a library that sees
- * events can take a wake hook, which signals the task that waits for it. OpenRTOSAL gives
- * both for FreeRTOS, CMSIS-RTOS2, ThreadX, Zephyr, POSIX threads and Win32
- * (rtosal_<rtos>.h), plus the wait of the task that is woken. They all have one shape, so a
- * library that declares its hooks with these types takes any of them without a cast:
+ * Every adapter (rtosal_<rtos>.h, for FreeRTOS, CMSIS-RTOS2, ThreadX, Zephyr, POSIX threads
+ * and Win32) has the same three functions:
  *
- *   bool lock(void *arg, bool take);   take true: wait until held; false: give back.
- *                                      True when done; false for a NULL handle or an RTOS
- *                                      error. Never from an interrupt.
- *   void wake(void *arg);              signal the waiting task: returns at once, never
- *                                      blocks. Which contexts each adapter allows (a task,
- *                                      an interrupt) is in its header.
- *   bool wait(<object>, uint32_t ms);  block the calling task until a wake or ms, rounded up
- *                                      to ticks (computed in 64 bits, at least one, so 0
- *                                      never spins; clamped below the RTOS's "forever").
- *                                      True when woken.
+ *   rtosal_<rtos>_lock(mutex, true)   locks the mutex, waiting as long as needed; true once
+ *                                     locked
+ *   rtosal_<rtos>_lock(mutex, false)  unlocks it; true once unlocked
+ *   rtosal_<rtos>_wake(object)        wakes the task that sleeps in rtosal_<rtos>_wait();
+ *                                     never waits itself
+ *   rtosal_<rtos>_wait(object, ms)    sleeps until woken, or until ms have passed; true if
+ *                                     woken, false if the time ran out
  *
- * The argument comes first, then the rest. The application creates the mutex and the wake
- * object (statically where the RTOS can) and hands the adapters to the library:
+ * The lock is one function for both directions because a library takes it as one hook. It
+ * returns false only for a NULL handle or an RTOS error, and is never called from an
+ * interrupt. The wake is what you hand to a library that sees events, so it can wake your
+ * task. The wait is for your own task: milliseconds are rounded up to ticks, at least one,
+ * so wait(0) still sleeps a tick instead of spinning.
  *
- *   static StaticSemaphore_t s_mutex_buf;
- *   SemaphoreHandle_t mutex = xSemaphoreCreateMutexStatic(&s_mutex_buf);
- *   owlink_set_lock(&wifi, rtosal_freertos_lock, mutex);            // OpenWiFiLink, say
- *   owlink_pico_w_set_wake(rtosal_freertos_wake, xTaskGetCurrentTaskHandle());
+ * And helpers that create the mutex and the wake object without the RTOS's own calls:
+ * rtosal_<rtos>_mutex_init(&storage) / _deinit() in your memory, _mutex_create() /
+ * _delete() from the heap, the same for the wake object, with storage types such as
+ * rtosal_threadx_mutex_t (README.md, "Creating the objects").
+ *
+ * A library declares its hooks with the two types below; every adapter then passes in
+ * directly, without a cast, in C and C++. For example, with OpenWiFiLink on FreeRTOS:
+ *
+ *   static rtosal_freertos_mutex_t s_mutex;
+ *   TaskHandle_t self;
+ *
+ *   // in the task that will poll, once the scheduler runs:
+ *   owlink_set_lock(&wifi, rtosal_freertos_lock, rtosal_freertos_mutex_init(&s_mutex));
+ *   self = rtosal_freertos_wake_self();
+ *   if (self != NULL)
+ *   {
+ *     owlink_pico_w_set_wake(rtosal_freertos_wake, self);
+ *   }
  *   for (;;)
  *   {
  *     if (rtosal_freertos_wait(owlink_poll(&wifi)))
@@ -35,8 +46,9 @@
  *     }
  *   }
  *
- * A library that tries the lock when it is set (OpenWiFiLink's owlink_set_lock() does)
- * must be called from a task with the kernel running.
+ * A library that tests the lock when it is given one (OpenWiFiLink's owlink_set_lock()
+ * does) must be handed it from a running task: an RTOS only lets a running task wait on a
+ * mutex.
  *
  * SPDX-License-Identifier: MIT
  */
@@ -48,19 +60,19 @@
 #include <stdint.h>
 
 #define RTOSAL_VERSION_MAJOR 0
-#define RTOSAL_VERSION_MINOR 1
+#define RTOSAL_VERSION_MINOR 2
 #define RTOSAL_VERSION_PATCH 0
-#define RTOSAL_VERSION "0.1.0"
+#define RTOSAL_VERSION "0.2.0"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-/** A lock hook: @p take true takes the lock (waiting as long as it takes), false gives it
- *  back; true when done. */
+/** A lock hook: @p take true locks (waiting as long as needed), false unlocks; true when
+ *  done. */
 typedef bool (*rtosal_lock_fn_t)(void *arg, bool take);
 
-/** A wake hook: signals the task that waits; returns at once and never blocks. */
+/** A wake hook: wakes the task that waits; returns at once and never waits. */
 typedef void (*rtosal_wake_fn_t)(void *arg);
 
 #ifdef __cplusplus
