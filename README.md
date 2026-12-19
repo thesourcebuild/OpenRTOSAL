@@ -45,89 +45,17 @@ Every adapter then passes in directly, with no cast, in C and C++. The lock retu
 
 ## Creating the objects
 
-The lock needs a mutex, and on four of the six RTOSes the wake needs an object too. Each
-adapter has helpers that make them, in two kinds:
+The lock needs a mutex, and on ThreadX, Zephyr, POSIX and Win32 the wake needs an object
+too. Each adapter has helpers that create them: `_init(&storage)` in memory you own, or
+`_create()` from the heap. Both return the object, or NULL if they failed:
 
-- **Static, in your memory:** `_init(&storage)`, where `storage` is a variable of the
-  adapter's storage type (usually `static`). End it with `_deinit()`.
-- **Dynamic, from the heap:** `_create()`, from the RTOS's heap (`malloc()` on a host). End
-  it with `_delete()`, which frees the memory only after the RTOS has deleted the object.
+```c
+static rtosal_zephyr_mutex_t s_mutex;
+owlink_set_lock(&wifi, rtosal_zephyr_lock, rtosal_zephyr_mutex_init(&s_mutex));
+```
 
-Each `_init()` and `_create()` returns what you hand on (the lock's or the wake's `arg`), or
-NULL if it failed. Each `_deinit()` and `_delete()` returns `true` when done. The RTOS's own
-calls, in the last column, still work: the adapters take any object of the right type,
-however it was made.
-
-| RTOS | Object | Static (your memory) | Dynamic (the heap) | Instead of |
-|---|---|---|---|---|
-| FreeRTOS | lock | `rtosal_freertos_mutex_init(&storage)` | `rtosal_freertos_mutex_create()` | `xSemaphoreCreateMutexStatic()`, `xSemaphoreCreateMutex()` |
-| | wake | `rtosal_freertos_wake_self()`: the calling task; there is no object | | `xTaskGetCurrentTaskHandle()` |
-| CMSIS-RTOS2 | lock | `rtosal_cmsis_mutex_init(cb_mem, cb_size)` | `rtosal_cmsis_mutex_create()` | `osMutexNew()` with an `osMutexAttr_t` |
-| | wake | `rtosal_cmsis_wake_self()`: the calling thread; there is no object | | `osThreadGetId()` |
-| ThreadX | lock | `rtosal_threadx_mutex_init(&storage)` | `rtosal_threadx_mutex_create(pool)` | `tx_mutex_create()`, `tx_byte_allocate()` |
-| | wake | `rtosal_threadx_wake_init(&storage)` | `rtosal_threadx_wake_create(pool)` | `tx_semaphore_create()` |
-| Zephyr | lock | `rtosal_zephyr_mutex_init(&storage)` | `rtosal_zephyr_mutex_create()` | `k_mutex_init()`, `k_malloc()` |
-| | wake | `rtosal_zephyr_wake_init(&storage)` | `rtosal_zephyr_wake_create()` | `k_sem_init(sem, 0, 1)` |
-| POSIX threads | lock | `rtosal_pthread_mutex_init(&storage)` | `rtosal_pthread_mutex_create()` | `pthread_mutex_init()` |
-| | wake | `rtosal_pthread_wake_init(&storage)` | `rtosal_pthread_wake_create()` | a mutex, a condition variable and a flag |
-| Win32 | lock | `rtosal_win32_mutex_init(&storage)` | `rtosal_win32_mutex_create()` | `InitializeSRWLock()` |
-| | wake | | `rtosal_win32_wake_create()` | `CreateEventW()` |
-
-The storage types are `rtosal_<rtos>_mutex_t` and `rtosal_<rtos>_wake_t`: on FreeRTOS
-`StaticSemaphore_t`, on ThreadX `TX_MUTEX` and `TX_SEMAPHORE`, on Zephyr `struct k_mutex` and
-`struct k_sem`, on POSIX `pthread_mutex_t` and OpenRTOSAL's own wake, on Win32 `SRWLOCK`.
-CMSIS-RTOS2 has none, because the control block's size belongs to the implementation (see
-below). Win32's wake is an event, always a kernel object, so it has only `_wake_create()`
-and `_wake_delete()`.
-
-**Where the wake has no object** (FreeRTOS, CMSIS-RTOS2), `_wake_self()` gives the calling
-task, so call it in the task that waits. Called anywhere else, it gives that other task, and
-the hook would wake the wrong one.
-
-**Which helpers exist** depends on the RTOS's configuration. A helper it can't support
-isn't declared, so calling it is a compile error that names it, not a link error.
-
-- **FreeRTOS:** the mutex helpers need `configUSE_MUTEXES 1`, and `_mutex_init()` needs
-  `configSUPPORT_STATIC_ALLOCATION 1`, `_mutex_create()` `configSUPPORT_DYNAMIC_ALLOCATION 1`.
-  `_wake_self()` needs `INCLUDE_xTaskGetCurrentTaskHandle 1` or `configUSE_MUTEXES 1`. It
-  returns NULL before the scheduler has started, if FreeRTOS can tell
-  (`INCLUDE_xTaskGetSchedulerState 1` or `configUSE_TIMERS 1`); without either it doesn't
-  check. `RTOSAL_FREERTOS_HAS_MUTEX_INIT`, `RTOSAL_FREERTOS_HAS_MUTEX_CREATE` and
-  `RTOSAL_FREERTOS_HAS_WAKE_SELF` are 1 for the helpers that exist.
-- **Zephyr:** the `_create()` helpers need Zephyr's heap: `K_HEAP_MEM_POOL_SIZE` above 0
-  (`CONFIG_HEAP_MEM_POOL_SIZE`, plus what subsystems add). `RTOSAL_ZEPHYR_HAS_HEAP` is 1 when
-  they exist. With `CONFIG_USERSPACE` they are for kernel-mode threads only, since a
-  `k_malloc()`'d object is not a kernel object.
-- **CMSIS-RTOS2:** `cb_size` must fit the implementation's control block: exactly
-  `osRtxMutexCbSize` on CMSIS-RTX (it refuses any other size), at least
-  `sizeof(StaticSemaphore_t)` on CMSIS-FreeRTOS, at least `sizeof(struct cmsis_rtos_mutex_cb)`
-  on Zephyr's layer. A NULL `cb_mem` gives NULL, instead of a mutex `osMutexNew()` would
-  quietly allocate.
-- **ThreadX:** the `_create()` helpers take a byte pool you create (`tx_byte_pool_create()`).
-  Creating is allowed in `tx_application_define()` and in threads; `_deinit()` and
-  `_delete()` are allowed only in threads (in `tx_application_define()` they return false and
-  free nothing). That check relies on ThreadX's error checking, which is on unless the build
-  defines `TX_DISABLE_ERROR_CHECKING`.
-
-**About `tx_`:** it is ThreadX's own prefix ("tx" for ThreadX), not OpenRTOSAL's. With the
-helpers and the `rtosal_threadx_*` types, your code makes the lock and the wake without any
-`tx_` call or `TX_` type. Only the dynamic helpers' byte pool, and your threads, are still
-made with ThreadX's own calls.
-
-**Three rules for every object:**
-
-1. **Create it once.** Creating it again while it's in use silently resets it on FreeRTOS;
-   ThreadX refuses, and the helper returns NULL.
-2. **End it only when nothing uses it:** no task holds or waits on it, and the library has
-   let go of it first (OpenWiFiLink: `owlink_set_lock(&wifi, NULL, NULL)` and the port's
-   `set_wake(NULL, NULL)`).
-3. **`_delete()` only what `_create()` returned,** and `_deinit()` only what `_init()` made.
-
-The mutexes have priority inheritance on FreeRTOS, CMSIS-RTOS2 (`osMutexPrioInherit`),
-ThreadX (`TX_INHERIT`) and Zephyr; POSIX and Win32 don't. ThreadX and Zephyr mutexes are
-always recursive (their owner may take them again), which a library that never nests its
-lock doesn't notice. The POSIX mutex checks errors (`PTHREAD_MUTEX_ERRORCHECK`): a second lock
-by its owner, or an unlock by another thread, returns false instead of being undefined.
+**[CREATING_OBJECTS.md](CREATING_OBJECTS.md)** has every helper for each RTOS, the settings
+they need, and the rules for ending the objects.
 
 ## Adapters
 
@@ -314,7 +242,7 @@ builds.
 
 - **Creation helpers on every adapter,** static and dynamic, with storage types
   (`rtosal_<rtos>_mutex_t`, `rtosal_<rtos>_wake_t`): see
-  [Creating the objects](#creating-the-objects). Nothing that worked in 0.1.0 changes,
+  [CREATING_OBJECTS.md](CREATING_OBJECTS.md). Nothing that worked in 0.1.0 changes,
   except the next point.
 - **`rtosal_pthread_wake_init()` returns the wake's pointer, or NULL,** instead of `true` or
   `false`. In a condition it works as before (`if (rtosal_pthread_wake_init(&w))`); a
