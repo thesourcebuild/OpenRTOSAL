@@ -1,0 +1,42 @@
+{
+  "version": 3,
+  "configurePresets": [
+    {
+      "name": "desktop",
+      "displayName": "Desktop",
+      "description": "The host's adapter (Win32 or pthread) and its tests, with the host's compiler",
+      "binaryDir": "build/desktop-${hostSystemName}",
+      "cacheVariables": {
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON"
+      }
+    },
+    {
+      "name": "sanitize",
+      "displayName": "Sanitizers",
+      "description": "As desktop, with AddressSanitizer and UndefinedBehaviorSanitizer (GCC or Clang: Linux, macOS, WSL)",
+      "binaryDir": "build/sanitize",
+      "cacheVariables": {
+        "RTOSAL_SANITIZE": "ON",
+        "CMAKE_BUILD_TYPE": "Debug"
+      },
+      "condition": { "type": "notEquals", "lhs": "${hostSystemName}", "rhs": "Windows" }
+    }
+  ],
+  "buildPresets": [
+    { "name": "desktop", "configurePreset": "desktop", "configuration": "Debug" },
+    { "name": "sanitize", "configurePreset": "sanitize" }
+  ],
+  "testPresets": [
+    {
+      "name": "desktop",
+      "configurePreset": "desktop",
+      "configuration": "Debug",
+      "output": { "outputOnFailure": true }
+    },
+    {
+      "name": "sanitize",
+      "configurePreset": "sanitize",
+      "output": { "outputOnFailure": true }
+    }
+  ]
+}

@@ -1,0 +1,8 @@
+# Build output
+build/
+
+# One machine's presets (CMakePresets.json is shared)
+CMakeUserPresets.json
+
+# Editors
+.vscode/
