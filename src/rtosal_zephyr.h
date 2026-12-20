@@ -1,211 +1,12 @@
 /**
  * @file rtosal_zephyr.h
- * @brief OpenRTOSAL on Zephyr: a k_mutex as the lock, a k_sem of limit 1 as the wake, its
- *        wait; the timed and recursive mutex, semaphores (k_sem), queues (k_msgq) and threads
- *        (k_thread); and helpers that create them.
+ * @brief OpenRTOSAL on Zephyr: the lock (k_mutex), the wake (k_sem) and its wait; mutexes,
+ *        semaphores, queues (k_msgq), threads, time, event and thread flags (k_event), timers
+ *        (k_timer), memory pools (k_mem_slab), and helpers that create them.
  *
  * Build: target_sources(app PRIVATE <OpenRTOSAL>/src/rtosal_zephyr.c) and
- * target_include_directories(app PRIVATE <OpenRTOSAL>/src) in the application's
- * CMakeLists.txt.
- *
- * Usage (the lock and the wake):
- *
- *   static rtosal_zephyr_mutex_t s_mutex;
- *   static rtosal_zephyr_wake_t s_wake;
- *   rtosal_zephyr_wake_t *wake;
- *
- *   // in the thread that waits:
- *   owlink_set_lock(&wifi, rtosal_zephyr_lock, rtosal_zephyr_mutex_create_static(&s_mutex));
- *   wake = rtosal_zephyr_wake_create_static(&s_wake);
- *   if (wake != NULL)                                // a NULL wake would make wait spin
- *   {
- *     <library>_set_wake(rtosal_zephyr_wake, wake);
- *   }
- *   for (;;)
- *   {
- *     if (rtosal_zephyr_wait(wake, owlink_poll(&wifi)))
- *     {
- *       owlink_wake(&wifi);
- *     }
- *   }
- *
- * Creating (CREATING_OBJECTS.md): _create_static(&storage) makes an object in memory the
- * caller gives (k_mutex_init(), k_sem_init(), k_msgq_init(), k_thread_create());
- * _create_heap() makes one in memory the helper allocates from Zephyr's system heap
- * (k_malloc(); a thread's record with k_aligned_alloc() and its stack with
- * k_thread_stack_alloc()). The _heap helpers exist only when the build has that heap
- * (RTOSAL_ZEPHYR_HAS_HEAP: K_HEAP_MEM_POOL_SIZE above 0, which is CONFIG_HEAP_MEM_POOL_SIZE
- * plus what subsystems add, with CONFIG_KERNEL_MEM_POOL); the heap thread needs more
- * (Threads, below). NULL on failure. With CONFIG_USERSPACE a k_malloc'd object is not a kernel
- * object: the _heap helpers are for kernel-mode threads only. End each object with its own
- * pair: _delete_static for _create_static, _delete_heap for _create_heap. The mutex's, the
- * wake's and the semaphore's _delete_static have nothing to end (Zephyr keeps no list of
- * them): they return true (false for NULL). Create an object once; end it only when no
- * thread holds or waits on it and after every library has let go of it.
- *
- * The wake: k_sem_give() is allowed from an interrupt, so the one wake serves both contexts.
- * A library that tests the lock when it is given one is handed it from a thread with the
- * kernel running.
- *
- * Timeouts: calls that wait take ms: RTOSAL_NO_WAIT is K_NO_WAIT, RTOSAL_WAIT_FOREVER is
- * K_FOREVER, anything else is K_MSEC(ms), which Zephyr rounds up to ticks (at least one).
- * Without CONFIG_TIMEOUT_64BIT a timeout is a signed 32-bit tick count, so a finite wait is
- * kept below INT32_MAX ticks of CONFIG_SYS_CLOCK_TICKS_PER_SEC: it never becomes K_FOREVER,
- * but a longer one ends early. rtosal_zephyr_wait() keeps its own rules: there 0 still sleeps
- * a tick, and 0xFFFFFFFF is the longest finite wait, not "forever". So
- * rtosal_zephyr_queue_receive(q, &m, <library>_poll()) doesn't block when the poll returns 0,
- * where rtosal_zephyr_wait(wake, 0) sleeps a tick.
- *
- * Mutexes (MUTEXES.md): rtosal_zephyr_mutex_lock(m, ms) / _unlock(m); the hook lock is
- * lock(m, RTOSAL_WAIT_FOREVER) / unlock(m). A k_mutex has priority inheritance and is always
- * recursive: its owner may lock it again (true), and each lock needs its own unlock (the
- * depth is not checked for overflow). So the recursive mutex is the same object:
- * rtosal_zephyr_recursive_mutex_t is the mutex type, and every rtosal_zephyr_recursive_* name
- * is a real function that calls the plain one (each has an address; recursive_lock is an
- * rtosal_lock_fn_t). An unlock by a thread that doesn't hold the mutex (-EPERM), or of a
- * mutex nobody holds (-EINVAL), returns false. Those two, and the queue's -EBUSY below, are
- * Zephyr's runtime checks (CHECKIF): with CONFIG_ASSERT_ON_ERRORS they assert instead, and
- * with CONFIG_NO_RUNTIME_CHECKS they are skipped (the call then goes ahead). Threads only.
- *
- *   static rtosal_zephyr_mutex_t s_m;
- *   rtosal_zephyr_mutex_t *m = rtosal_zephyr_mutex_create_static(&s_m);
- *
- *   if (rtosal_zephyr_mutex_lock(m, 100U))           // up to 100 ms
- *   {
- *     ...
- *     (void)rtosal_zephyr_mutex_unlock(m);
- *   }
- *
- * Semaphores (SEMAPHORES.md): binary (max 1) and counting, a k_sem (k_sem_init(s, initial,
- * max)): max 1 .. K_SEM_MAX_LIMIT and initial at most max, else NULL. k_sem_give() at the
- * limit silently does nothing, so give holds a lock of OpenRTOSAL's (a k_spinlock: a real
- * lock across CPUs on SMP, interrupts masked on one core) around "count below the limit, then
- * k_sem_give()", and returns false at the limit. That is atomic only against gives through
- * OpenRTOSAL, and it reads the k_sem's limit field. In a thread the whole is also wrapped in
- * k_sched_lock() / k_sched_unlock(), so a woken higher-priority taker runs as soon as give
- * returns; in an interrupt (k_is_in_isr()) there is no scheduler lock, and the interrupt's
- * exit reschedules. give checks the context itself, so give and give_from_isr are the same
- * code; give_from_isr is the name every adapter has for interrupts. Under CONFIG_USERSPACE
- * give is for kernel-mode threads. take waits (threads only); count is k_sem_count_get().
- *
- *   static rtosal_zephyr_semaphore_t s_s;
- *   rtosal_zephyr_semaphore_t *s = rtosal_zephyr_semaphore_create_static(&s_s, 1U, 0U);
- *
- *   (void)rtosal_zephyr_semaphore_give_from_isr(s);  // in an interrupt
- *   if (rtosal_zephyr_semaphore_take(s, RTOSAL_WAIT_FOREVER))  // in a thread
- *   {
- *     ...
- *   }
- *
- * Queues (QUEUES.md): up to length items of item_size bytes each, copied in and out, first
- * in first out; a k_msgq. item_size and length 1 or more, and item_size * length (for
- * _create_heap plus sizeof(struct k_msgq)) within uint32_t, else NULL; nothing is allocated
- * before those checks. The static buffer holds item_size * length bytes and needs no
- * alignment (Zephyr's kernel.h says so); the heap queue is one k_malloc() for the k_msgq and
- * its buffer, then k_msgq_init() (not k_msgq_alloc_init(), which takes the calling thread's
- * resource pool). send_from_isr (K_NO_WAIT) and the queue wake may run in an interrupt; a
- * waiting send from an interrupt hits a kernel assert. Receive, peek, count, reset, create
- * and delete are for threads. A NULL queue or item gives false (count gives 0). Reset
- * (k_msgq_purge()) empties the queue; reset only when no thread is blocked sending: Zephyr
- * wakes every blocked sender, and their sends return false. End a queue only when no thread
- * waits on it and every library holding a queue wake on it has let go: k_msgq_cleanup()
- * returns -EBUSY while a thread waits, and _delete_* then returns false (a CHECKIF, as above).
- * Without CONFIG_KERNEL_MEM_POOL, Zephyr's k_msgq_cleanup() doesn't link (it calls k_free(),
- * which that pool provides), so there _delete_static can't ask and returns true.
- *
- *   static rtosal_zephyr_queue_t s_q;
- *   static char s_q_buf[sizeof(struct msg) * 8U];
- *   rtosal_zephyr_queue_t *q =
- *       rtosal_zephyr_queue_create_static(&s_q, s_q_buf, sizeof(struct msg), 8U);
- *   struct msg in, out;
- *
- *   (void)rtosal_zephyr_queue_send(q, &in, RTOSAL_NO_WAIT);
- *   if (rtosal_zephyr_queue_receive(q, &out, RTOSAL_WAIT_FOREVER))
- *   {
- *     ...
- *   }
- *
- * The queue wake: rtosal_zephyr_queue_wake(&arg) sends arg.item to arg.queue without
- * waiting, from a thread or an interrupt. It has the wake hook's shape, so it passes to any
- * library's set-wake call with &arg, which the caller keeps alive, with its item, while the
- * library holds it. A NULL arg, queue or item does nothing. When the queue is full the wake
- * item is dropped, so the receiver treats any item it receives as a reason to poll the
- * library. Wakes pile up, up to length.
- *
- *   static rtosal_zephyr_queue_wake_t s_qw;
- *   static const struct msg s_poll = { MSG_POLL };
- *
- *   s_qw.queue = q;
- *   s_qw.item = &s_poll;
- *   <library>_set_wake(rtosal_zephyr_queue_wake, &s_qw);
- *   for (;;)
- *   {
- *     if (rtosal_zephyr_queue_receive(q, &out, <library>_poll()))
- *     {
- *       ...                                          // any item: the library polls next
- *     }
- *   }
- *
- * Threads (THREADS.md): a thread runs entry(arg) and ends when entry returns. Join, then
- * delete: rtosal_zephyr_thread_join() (k_thread_join(K_FOREVER)) waits until the thread has
- * ended; it may be repeated, and several threads may join one at once. The owner then
- * deletes the thread, also after it has ended, and only after every join has returned.
- * Delete from inside the thread itself, and a join of yourself, return false. Deleting a
- * thread that hasn't ended stops it (k_thread_abort()); a thread stopped this way may hold a
- * lock or leave data half-written. After delete_static returns true the storage and the
- * stack may be reused; delete_heap frees them. The handle is the record
- * (rtosal_zephyr_thread_t, its k_thread first); the trampoline gets it as p1.
- *
- * Priorities are Zephyr's own: K_HIGHEST_APPLICATION_THREAD_PRIO (-CONFIG_NUM_COOP_PRIORITIES)
- * .. K_LOWEST_APPLICATION_THREAD_PRIO (CONFIG_NUM_PREEMPT_PRIORITIES - 1); lower is more
- * urgent, negative is cooperative. Anything else gives NULL or false before Zephyr sees it.
- * The threads run in kernel mode, with no options (no K_FP_REGS, K_USER or K_ESSENTIAL).
- * stack_bytes is in bytes; 0 gives NULL. A static stack must come from
- * K_THREAD_STACK_DEFINE(), and its size from K_THREAD_STACK_SIZEOF(): the macros add the
- * guard area and the MPU/MMU alignment that a plain array lacks. name may be NULL; with
- * CONFIG_THREAD_NAME Zephyr copies it (k_thread_name_set()), otherwise it is ignored.
- *
- * self() is the calling thread's handle: the trampoline stores the record as the thread's
- * custom data before entry runs, and self() accepts it only if it equals k_current_get(), so
- * it is NULL in a thread OpenRTOSAL didn't create. It needs CONFIG_THREAD_CUSTOM_DATA
- * (RTOSAL_ZEPHYR_HAS_THREAD_SELF); don't set custom data (k_thread_custom_data_set()) in
- * OpenRTOSAL's threads. Before the kernel runs (k_is_pre_kernel()) join, delete and
- * set_priority return false and self() NULL. Resuming a thread that isn't suspended does
- * nothing and returns true. No thread function may be called from an interrupt.
- *
- *   K_THREAD_STACK_DEFINE(s_stack, 2048);
- *   static rtosal_zephyr_thread_t s_t;
- *   rtosal_zephyr_thread_t *t = rtosal_zephyr_thread_create_static(
- *       &s_t, s_stack, K_THREAD_STACK_SIZEOF(s_stack), worker, &ctx, 5, "worker");
- *
- *   if ((t != NULL) && rtosal_zephyr_thread_join(t))
- *   {
- *     (void)rtosal_zephyr_thread_delete_static(t);
- *   }
- *
- * The heap thread, rtosal_zephyr_thread_create_heap(stack_bytes, entry, arg, priority, name),
- * exists when RTOSAL_ZEPHYR_HAS_THREAD_HEAP is 1: it needs CONFIG_DYNAMIC_THREAD (marked
- * experimental by Zephyr; it needs CONFIG_THREAD_STACK_INFO), a source of stacks
- * (CONFIG_DYNAMIC_THREAD_ALLOC, or CONFIG_DYNAMIC_THREAD_POOL_SIZE above 0) and the heap. The
- * record comes from the system heap (k_aligned_alloc(), aligned for the k_thread, which needs
- * 16 bytes on x86-64, on ia32 with SSE and on Xtensa HiFi, where k_malloc() gives only a
- * pointer's alignment). The stack (k_thread_stack_alloc()) comes, with
- * CONFIG_DYNAMIC_THREAD_POOL_SIZE above 0 and the default CONFIG_DYNAMIC_THREAD_PREFER_POOL,
- * first from Zephyr's static pool of CONFIG_DYNAMIC_THREAD_STACK_SIZE stacks (a larger
- * request skips it), otherwise, with CONFIG_DYNAMIC_THREAD_ALLOC, from the calling thread's
- * resource pool (CONFIG_DYNAMIC_THREAD_PREFER_ALLOC reverses the order). Threads inherit the
- * system heap as their pool from the thread that creates them, back to main(); a thread given
- * another pool (k_thread_heap_assign()), or none, gets its stack there, or NULL.
- *
- * Kconfig, in short: the _heap helpers need the system heap (CONFIG_HEAP_MEM_POOL_SIZE); the
- * heap thread also CONFIG_DYNAMIC_THREAD, CONFIG_THREAD_STACK_INFO and
- * CONFIG_DYNAMIC_THREAD_ALLOC or CONFIG_DYNAMIC_THREAD_POOL_SIZE; self() needs
- * CONFIG_THREAD_CUSTOM_DATA; names need CONFIG_THREAD_NAME. A helper the configuration can't
- * support isn't declared: calling it is an error with GCC 14+, Clang 16+ and C++, elsewhere a
- * warning ("implicit declaration") and then a link error.
- *
- * Interrupts: only the wake, rtosal_zephyr_queue_send_from_isr(), rtosal_zephyr_queue_wake()
- * and rtosal_zephyr_semaphore_give_from_isr() (or _give()) may run in an interrupt.
+ * target_include_directories(app PRIVATE <OpenRTOSAL>/src) in the app's CMakeLists.txt.
+ * Gates, Kconfig options, versions, contexts: docs/zephyr.md; shared rules: the topic docs.
  *
  * SPDX-License-Identifier: MIT
  */
@@ -213,10 +14,12 @@
 #ifndef RTOSAL_ZEPHYR_H
 #define RTOSAL_ZEPHYR_H
 
+#include <stddef.h>
 #include <zephyr/kernel.h>
+#include <zephyr/version.h>
 #include "rtosal.h"
 
-/* The heap helpers exist when k_malloc() does. */
+/* The _heap helpers: Zephyr's system heap (k_malloc()) exists. */
 #if defined(K_HEAP_MEM_POOL_SIZE) && (K_HEAP_MEM_POOL_SIZE > 0)
 #define RTOSAL_ZEPHYR_HAS_HEAP 1
 #else
@@ -237,12 +40,83 @@
 #define RTOSAL_ZEPHYR_HAS_THREAD_HEAP 0
 #endif
 
-/* self() reads the thread's custom data. */
+/* self(): CONFIG_THREAD_CUSTOM_DATA. */
 #if defined(CONFIG_THREAD_CUSTOM_DATA)
 #define RTOSAL_ZEPHYR_HAS_THREAD_SELF 1
 #else
 #define RTOSAL_ZEPHYR_HAS_THREAD_SELF 0
 #endif
+
+/* Time in ms (32-bit and 64-bit), also from an interrupt: always. */
+#define RTOSAL_ZEPHYR_HAS_TIME_MS 1
+#define RTOSAL_ZEPHYR_HAS_TIME_MS64 1
+#define RTOSAL_ZEPHYR_HAS_TIME_MS_FROM_ISR 1
+
+/* Event flags and thread flags (set, set_from_isr): CONFIG_EVENTS and Zephyr 4.3 or later
+ *  (k_event_wait_safe()). */
+#if defined(CONFIG_EVENTS) && (ZEPHYR_VERSION_CODE >= ZEPHYR_VERSION(4, 3, 0))
+#define RTOSAL_ZEPHYR_HAS_EVENT_FLAGS 1
+#define RTOSAL_ZEPHYR_HAS_EVENT_FLAGS_STATIC 1
+#define RTOSAL_ZEPHYR_HAS_EVENT_FLAGS_FROM_ISR 1
+#define RTOSAL_ZEPHYR_HAS_THREAD_FLAGS 1
+#define RTOSAL_ZEPHYR_HAS_THREAD_FLAGS_FROM_ISR 1
+#else
+#define RTOSAL_ZEPHYR_HAS_EVENT_FLAGS 0
+#define RTOSAL_ZEPHYR_HAS_EVENT_FLAGS_STATIC 0
+#define RTOSAL_ZEPHYR_HAS_EVENT_FLAGS_FROM_ISR 0
+#define RTOSAL_ZEPHYR_HAS_THREAD_FLAGS 0
+#define RTOSAL_ZEPHYR_HAS_THREAD_FLAGS_FROM_ISR 0
+#endif
+
+/* The heap event flags: event flags and the heap. */
+#if RTOSAL_ZEPHYR_HAS_EVENT_FLAGS && RTOSAL_ZEPHYR_HAS_HEAP
+#define RTOSAL_ZEPHYR_HAS_EVENT_FLAGS_HEAP 1
+#else
+#define RTOSAL_ZEPHYR_HAS_EVENT_FLAGS_HEAP 0
+#endif
+
+/* Thread flags of the calling thread (wait, clear, get): thread flags and self(). */
+#if RTOSAL_ZEPHYR_HAS_THREAD_FLAGS && RTOSAL_ZEPHYR_HAS_THREAD_SELF
+#define RTOSAL_ZEPHYR_HAS_THREAD_FLAGS_SELF 1
+#else
+#define RTOSAL_ZEPHYR_HAS_THREAD_FLAGS_SELF 0
+#endif
+
+/* Timers: a system clock, and not SMP before Zephyr 4.5.1 (k_timer_stop() can lose a race
+ *  with an expiry on another CPU there). */
+#if defined(CONFIG_SYS_CLOCK_EXISTS) &&                                                          \
+    !(defined(CONFIG_SMP) && (ZEPHYR_VERSION_CODE < ZEPHYR_VERSION(4, 5, 1)))
+#define RTOSAL_ZEPHYR_HAS_TIMER 1
+#define RTOSAL_ZEPHYR_HAS_TIMER_STATIC 1
+#else
+#define RTOSAL_ZEPHYR_HAS_TIMER 0
+#define RTOSAL_ZEPHYR_HAS_TIMER_STATIC 0
+#endif
+
+/* The heap timer: timers and the heap. */
+#if RTOSAL_ZEPHYR_HAS_TIMER && RTOSAL_ZEPHYR_HAS_HEAP
+#define RTOSAL_ZEPHYR_HAS_TIMER_HEAP 1
+#else
+#define RTOSAL_ZEPHYR_HAS_TIMER_HEAP 0
+#endif
+
+/* Memory pools (alloc, free, available, also from an interrupt), static: always. */
+#define RTOSAL_ZEPHYR_HAS_POOL 1
+#define RTOSAL_ZEPHYR_HAS_POOL_STATIC 1
+#define RTOSAL_ZEPHYR_HAS_POOL_FROM_ISR 1
+
+/* The heap pool: the heap. */
+#if RTOSAL_ZEPHYR_HAS_HEAP
+#define RTOSAL_ZEPHYR_HAS_POOL_HEAP 1
+#else
+#define RTOSAL_ZEPHYR_HAS_POOL_HEAP 0
+#endif
+
+/** The bits an event flags group can hold (all 32). */
+#define RTOSAL_ZEPHYR_EVENT_FLAGS_BITS 0xFFFFFFFFU
+
+/** The bits a thread's flags can hold (all 32). */
+#define RTOSAL_ZEPHYR_THREAD_FLAGS_BITS 0xFFFFFFFFU
 
 #ifdef __cplusplus
 extern "C" {
@@ -276,33 +150,93 @@ typedef struct
   rtosal_thread_fn_t entry;
   void *arg;
   k_thread_stack_t *stack; /* a heap thread's stack, to free; NULL for a static thread */
+#if RTOSAL_ZEPHYR_HAS_THREAD_FLAGS
+  struct k_event flags; /* the thread flags */
+#endif
 } rtosal_zephyr_thread_t;
+
+#if RTOSAL_ZEPHYR_HAS_EVENT_FLAGS
+/** Storage for an event flags group. */
+typedef struct k_event rtosal_zephyr_event_flags_t;
+#endif
+
+#if RTOSAL_ZEPHYR_HAS_TIMER
+/** A timer's record, which is its handle (the k_timer first). The fields are OpenRTOSAL's. */
+typedef struct
+{
+  struct k_timer timer;
+  rtosal_timer_fn_t fn;
+  void *arg;
+  uint64_t period; /* ticks */
+  bool periodic;
+  uint8_t state;          /* stopped, running (read for periodic timers), being deleted */
+  struct k_spinlock lock; /* guards state and period */
+} rtosal_zephyr_timer_t;
+#endif
+
+/** A pool buffer's element: a static buffer is an array of these. */
+typedef union
+{
+  uint64_t u64;
+  void *ptr;
+} rtosal_zephyr_pool_word_t;
+
+/** Helper for RTOSAL_ZEPHYR_POOL_ALIGN (not for use). */
+struct rtosal_zephyr_pool_align_helper
+{
+  char c;
+  rtosal_zephyr_pool_word_t w;
+};
+
+/** Every block's alignment: rtosal_zephyr_pool_word_t's (8, or 4 on ABIs such as i386). */
+#define RTOSAL_ZEPHYR_POOL_ALIGN ((uint32_t)offsetof(struct rtosal_zephyr_pool_align_helper, w))
+
+/** The words a static pool's buffer needs: @p count blocks of @p block_size bytes, each
+ *  rounded up to RTOSAL_ZEPHYR_POOL_ALIGN (and to at least a pointer). */
+#define RTOSAL_ZEPHYR_POOL_WORDS(block_size, count)                                            \
+  ((uint32_t)((((((((uint64_t)(block_size) < (uint64_t)sizeof(void *))                       \
+                     ? (uint64_t)sizeof(void *)                                              \
+                     : (uint64_t)(block_size)) +                                             \
+                    RTOSAL_ZEPHYR_POOL_ALIGN - 1U) /                                           \
+                   RTOSAL_ZEPHYR_POOL_ALIGN) *                                                 \
+                  RTOSAL_ZEPHYR_POOL_ALIGN * (uint64_t)(count)) +                              \
+                 sizeof(rtosal_zephyr_pool_word_t) - 1U) /                                     \
+              sizeof(rtosal_zephyr_pool_word_t)))
+
+/** A pool's record, which is its handle: the k_mem_slab and its blocks' bounds. */
+typedef struct
+{
+  struct k_mem_slab slab;
+  uintptr_t base;  /* the first block */
+  uint32_t stride; /* bytes per block */
+  uint32_t count;
+} rtosal_zephyr_pool_t;
 
 /* ---- The lock, the wake and the wait ---- */
 
 /** The lock (rtosal_lock_fn_t): @p mutex is an rtosal_zephyr_mutex_t *. Waits forever;
- *  false for NULL or when the call fails (k_mutex_lock() / k_mutex_unlock() not 0). */
+ *  false for NULL or when the call fails. Threads only. */
 bool rtosal_zephyr_lock(void *mutex, bool take);
 
 /** The wake (rtosal_wake_fn_t): @p wake is the rtosal_zephyr_wake_t * the waiting thread
  *  waits on. From a thread or an interrupt. */
 void rtosal_zephyr_wake(void *wake);
 
-/** Sleep on @p wake until a wake or @p ms (at least 1; Zephyr rounds up to ticks): true when
- *  woken; false for NULL. */
+/** Sleep on @p wake until a wake or @p ms (at least 1; rounded up to ticks): true when woken;
+ *  false for NULL. Threads only. */
 bool rtosal_zephyr_wait(rtosal_zephyr_wake_t *wake, uint32_t ms);
 
 /* ---- Mutexes ---- */
 
-/** A mutex in @p storage (k_mutex_init()); NULL for NULL or on failure. */
+/** A mutex in @p storage (k_mutex_init()); NULL for NULL or on failure. Threads or start-up
+ *  code. */
 rtosal_zephyr_mutex_t *rtosal_zephyr_mutex_create_static(rtosal_zephyr_mutex_t *storage);
 
 /** End a mutex made by _mutex_create_static(): nothing to end; false for NULL. */
 bool rtosal_zephyr_mutex_delete_static(rtosal_zephyr_mutex_t *mutex);
 
-/** Lock @p mutex, waiting up to @p ms (RTOSAL_NO_WAIT, RTOSAL_WAIT_FOREVER or ms): true if
- *  locked (also by its owner again); false if not in time, for NULL or on an error. Threads
- *  only. */
+/** Lock @p mutex, waiting up to @p ms: true if locked (also by its owner again); false if not
+ *  in time, for NULL or on an error. Threads only. */
 bool rtosal_zephyr_mutex_lock(rtosal_zephyr_mutex_t *mutex, uint32_t ms);
 
 /** Unlock @p mutex once: true when done; false for NULL, a thread that doesn't hold it
@@ -392,24 +326,20 @@ void rtosal_zephyr_queue_wake(void *arg);
 
 /* ---- Threads (never from an interrupt) ---- */
 
-/** A thread in @p storage on @p stack (K_THREAD_STACK_DEFINE(), @p stack_bytes from
- *  K_THREAD_STACK_SIZEOF()), started at once, running @p entry(@p arg) at @p priority;
- *  @p name may be NULL. NULL for NULL storage, stack or entry, @p stack_bytes 0, or a
- *  priority out of range. */
+/** A thread in @p storage on @p stack (K_THREAD_STACK_DEFINE(), K_THREAD_STACK_SIZEOF()),
+ *  started at once, running @p entry(@p arg); NULL on a bad argument. Threads or start-up. */
 rtosal_zephyr_thread_t *rtosal_zephyr_thread_create_static(rtosal_zephyr_thread_t *storage,
                                                            k_thread_stack_t *stack,
                                                            uint32_t stack_bytes,
                                                            rtosal_thread_fn_t entry, void *arg,
                                                            int priority, const char *name);
 
-/** Release a thread made by _thread_create_static(), stopping it first if it hasn't ended
- *  (k_thread_abort()): true when done; false for NULL, from the thread itself, before the
- *  kernel runs, or on an error. */
+/** Release a thread made by _thread_create_static(), stopping it if it hasn't ended: true when
+ *  done; false for NULL, from itself, before the kernel runs or on an error. Threads only. */
 bool rtosal_zephyr_thread_delete_static(rtosal_zephyr_thread_t *thread);
 
-/** Wait until @p thread has ended (k_thread_join(K_FOREVER)): true once it has (again on a
- *  second join); false for NULL, the calling thread itself, before the kernel runs, or on an
- *  error. */
+/** Wait until @p thread has ended: true once it has (also again); false for NULL, the caller
+ *  itself, before the kernel runs or on an error. Threads only. */
 bool rtosal_zephyr_thread_join(rtosal_zephyr_thread_t *thread);
 
 /** Change @p thread's priority (k_thread_priority_set()): true when done; false for NULL, a
@@ -429,6 +359,134 @@ bool rtosal_zephyr_thread_resume(rtosal_zephyr_thread_t *thread);
  *  kernel runs. */
 rtosal_zephyr_thread_t *rtosal_zephyr_thread_self(void);
 #endif
+
+/* ---- Time ---- */
+
+/** Milliseconds since an arbitrary origin, wrapping modulo 2^32 (k_uptime_get_32()). Any
+ *  context. */
+uint32_t rtosal_zephyr_time_ms(void);
+
+/** Milliseconds since the kernel started, 64-bit (k_uptime_get()). Any context. */
+uint64_t rtosal_zephyr_time_ms64(void);
+
+/** rtosal_zephyr_time_ms(), under the name every adapter has for interrupts. */
+uint32_t rtosal_zephyr_time_ms_from_isr(void);
+
+#if RTOSAL_ZEPHYR_HAS_EVENT_FLAGS
+/* ---- Event flags ---- */
+
+/** An event flags group in @p storage (k_event_init()), all bits clear; NULL for NULL.
+ *  Threads or start-up code. */
+rtosal_zephyr_event_flags_t *rtosal_zephyr_event_flags_create_static(
+    rtosal_zephyr_event_flags_t *storage);
+
+/** End a group made by _event_flags_create_static(): nothing to end (Zephyr can't tell
+ *  whether a thread waits); false for NULL. */
+bool rtosal_zephyr_event_flags_delete_static(rtosal_zephyr_event_flags_t *flags);
+
+/** OR @p bits into the group (k_event_post()): true when done; false for NULL or @p bits 0.
+ *  From a thread or an interrupt. */
+bool rtosal_zephyr_event_flags_set(rtosal_zephyr_event_flags_t *flags, uint32_t bits);
+
+/** The same as _event_flags_set(), under the name every adapter has for interrupts. */
+bool rtosal_zephyr_event_flags_set_from_isr(rtosal_zephyr_event_flags_t *flags, uint32_t bits);
+
+/** Clear @p bits (k_event_clear()): true when done; false for NULL or @p bits 0. From a thread
+ *  or an interrupt. */
+bool rtosal_zephyr_event_flags_clear(rtosal_zephyr_event_flags_t *flags, uint32_t bits);
+
+/** The group's bits now; 0 for NULL. From a thread or an interrupt. */
+uint32_t rtosal_zephyr_event_flags_get(rtosal_zephyr_event_flags_t *flags);
+
+/** Wait up to @p ms until any or all (@p mode) of @p bits are set: true if so, *@p got (may be
+ *  NULL) = the bits then set among @p bits (0 on false). Threads only. */
+bool rtosal_zephyr_event_flags_wait(rtosal_zephyr_event_flags_t *flags, uint32_t bits,
+                                    uint32_t mode, uint32_t ms, uint32_t *got);
+#endif
+
+#if RTOSAL_ZEPHYR_HAS_THREAD_FLAGS
+/* ---- Thread flags (threads made by OpenRTOSAL) ---- */
+
+/** OR @p bits into @p thread's flags: true when done; false for NULL or @p bits 0. From a
+ *  thread or an interrupt. */
+bool rtosal_zephyr_thread_flags_set(rtosal_zephyr_thread_t *thread, uint32_t bits);
+
+/** The same as _thread_flags_set(), under the name every adapter has for interrupts. */
+bool rtosal_zephyr_thread_flags_set_from_isr(rtosal_zephyr_thread_t *thread, uint32_t bits);
+#endif
+
+#if RTOSAL_ZEPHYR_HAS_THREAD_FLAGS_SELF
+/** The calling thread waits up to @p ms for any or all (@p mode) of @p bits, as
+ *  _event_flags_wait(); false in a thread OpenRTOSAL didn't create. Threads only. */
+bool rtosal_zephyr_thread_flags_wait(uint32_t bits, uint32_t mode, uint32_t ms, uint32_t *got);
+
+/** Clear the calling thread's @p bits: true when done; false for @p bits 0 or in a thread
+ *  OpenRTOSAL didn't create. Threads only. */
+bool rtosal_zephyr_thread_flags_clear(uint32_t bits);
+
+/** The calling thread's flags; 0 in a thread OpenRTOSAL didn't create. Threads only. */
+uint32_t rtosal_zephyr_thread_flags_get(void);
+#endif
+
+#if RTOSAL_ZEPHYR_HAS_TIMER
+/* ---- Timers (threads only: never from an interrupt or a timer callback) ---- */
+
+/** A stopped timer in @p storage calling @p fn(@p arg) in an interrupt, @p period_ms after
+ *  each start (again and again if @p periodic); NULL for NULL storage or fn, or a bad period. */
+rtosal_zephyr_timer_t *rtosal_zephyr_timer_create_static(rtosal_zephyr_timer_t *storage,
+                                                         rtosal_timer_fn_t fn, void *arg,
+                                                         uint32_t period_ms, bool periodic);
+
+/** End a timer made by _timer_create_static(), waiting for a callback in flight on another
+ *  CPU: true when done (the storage may be reused); false for NULL or after a delete. */
+bool rtosal_zephyr_timer_delete_static(rtosal_zephyr_timer_t *timer);
+
+/** Start the timer, or restart a running one: the next call is a period from now. True when
+ *  done; false for NULL or once delete has started. */
+bool rtosal_zephyr_timer_start(rtosal_zephyr_timer_t *timer);
+
+/** Stop the timer (true also when stopped); a callback already running may finish. False for
+ *  NULL or once delete has started. */
+bool rtosal_zephyr_timer_stop(rtosal_zephyr_timer_t *timer);
+
+/** A new period: a running timer restarts with it from now, a stopped one keeps it for its
+ *  next start. False for NULL, a bad period, or once delete has started. */
+bool rtosal_zephyr_timer_set_period(rtosal_zephyr_timer_t *timer, uint32_t period_ms);
+
+/** Whether the timer runs (a one-shot that has fired doesn't); false for NULL or once delete
+ *  has started. */
+bool rtosal_zephyr_timer_is_active(rtosal_zephyr_timer_t *timer);
+#endif
+
+/* ---- Memory pools ---- */
+
+/** A pool of @p count blocks of @p block_size bytes in @p buffer (@p buffer_words words, from
+ *  RTOSAL_ZEPHYR_POOL_WORDS()); NULL on a bad argument or a short or misaligned buffer. */
+rtosal_zephyr_pool_t *rtosal_zephyr_pool_create_static(rtosal_zephyr_pool_t *storage,
+                                                       rtosal_zephyr_pool_word_t *buffer,
+                                                       uint32_t buffer_words,
+                                                       uint32_t block_size, uint32_t count);
+
+/** End a pool made by _pool_create_static(): nothing to end (its blocks become invalid);
+ *  false for NULL. */
+bool rtosal_zephyr_pool_delete_static(rtosal_zephyr_pool_t *pool);
+
+/** A free block (RTOSAL_ZEPHYR_POOL_ALIGN-aligned), waiting up to @p ms for one; NULL if none
+ *  came in time, or for NULL. Threads only. */
+void *rtosal_zephyr_pool_alloc(rtosal_zephyr_pool_t *pool, uint32_t ms);
+
+/** A free block without waiting; NULL if none, or for NULL. From an interrupt or a thread. */
+void *rtosal_zephyr_pool_alloc_from_isr(rtosal_zephyr_pool_t *pool);
+
+/** Return @p block to @p pool: true when done; false for NULL or a pointer that isn't one of
+ *  the pool's blocks. From a thread or an interrupt. */
+bool rtosal_zephyr_pool_free(rtosal_zephyr_pool_t *pool, void *block);
+
+/** The same as _pool_free(), under the name every adapter has for interrupts. */
+bool rtosal_zephyr_pool_free_from_isr(rtosal_zephyr_pool_t *pool, void *block);
+
+/** How many blocks are free now; 0 for NULL. From a thread or an interrupt. */
+uint32_t rtosal_zephyr_pool_available(rtosal_zephyr_pool_t *pool);
 
 #if RTOSAL_ZEPHYR_HAS_HEAP
 /* ---- The heap helpers (kernel-mode threads only) ---- */
@@ -465,18 +523,43 @@ rtosal_zephyr_queue_t *rtosal_zephyr_queue_create_heap(uint32_t item_size, uint3
 /** End a queue made by _queue_create_heap() and free it: true when done; false for NULL or
  *  while a thread waits on it (-EBUSY; nothing is freed then). */
 bool rtosal_zephyr_queue_delete_heap(rtosal_zephyr_queue_t *queue);
+
+/** A pool from Zephyr's heap (k_aligned_alloc(): its record and its blocks); NULL as for
+ *  _pool_create_static(), or when the heap is full. */
+rtosal_zephyr_pool_t *rtosal_zephyr_pool_create_heap(uint32_t block_size, uint32_t count);
+
+/** Free a pool made by _pool_create_heap() (its blocks become invalid); false for NULL. */
+bool rtosal_zephyr_pool_delete_heap(rtosal_zephyr_pool_t *pool);
+#endif
+
+#if RTOSAL_ZEPHYR_HAS_EVENT_FLAGS_HEAP
+/** An event flags group from Zephyr's heap; NULL when it is full. */
+rtosal_zephyr_event_flags_t *rtosal_zephyr_event_flags_create_heap(void);
+
+/** Free a group made by _event_flags_create_heap(); false for NULL. */
+bool rtosal_zephyr_event_flags_delete_heap(rtosal_zephyr_event_flags_t *flags);
+#endif
+
+#if RTOSAL_ZEPHYR_HAS_TIMER_HEAP
+/** A timer from Zephyr's heap, as _timer_create_static(); NULL also when the heap is full.
+ *  Threads only. */
+rtosal_zephyr_timer_t *rtosal_zephyr_timer_create_heap(rtosal_timer_fn_t fn, void *arg,
+                                                       uint32_t period_ms, bool periodic);
+
+/** End a timer made by _timer_create_heap() as _timer_delete_static(), then free it: true
+ *  when done; false for NULL or after a delete. Threads only. */
+bool rtosal_zephyr_timer_delete_heap(rtosal_zephyr_timer_t *timer);
 #endif
 
 #if RTOSAL_ZEPHYR_HAS_THREAD_HEAP
-/** A thread whose record and stack the helper allocates (see Threads above), started at
- *  once; NULL as for _thread_create_static(), or when an allocation fails. */
+/** A thread whose record and stack the helper allocates (docs/zephyr.md), started at once;
+ *  NULL as for _thread_create_static(), or when an allocation fails. Threads only. */
 rtosal_zephyr_thread_t *rtosal_zephyr_thread_create_heap(uint32_t stack_bytes,
                                                          rtosal_thread_fn_t entry, void *arg,
                                                          int priority, const char *name);
 
-/** Release a thread made by _thread_create_heap(), stopping it first if it hasn't ended, and
- *  free its record and stack: true when done; false as for _thread_delete_static(), or when
- *  Zephyr refuses to free the stack (nothing is freed then). */
+/** Release a thread made by _thread_create_heap() as _thread_delete_static(), then free its
+ *  record and stack: false also when Zephyr refuses to free the stack. Threads only. */
 bool rtosal_zephyr_thread_delete_heap(rtosal_zephyr_thread_t *thread);
 #endif
 

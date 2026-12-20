@@ -1,6 +1,6 @@
 /**
  * @file rtosal_pthread.c
- * @brief OpenRTOSAL with POSIX threads (see rtosal_pthread.h).
+ * @brief OpenRTOSAL with POSIX threads (docs/posix.md).
  *
  * SPDX-License-Identifier: MIT
  */
@@ -27,6 +27,14 @@
 #define RTOSAL_PTHREAD_MAGIC_MUTEX 0x52544C58U
 #define RTOSAL_PTHREAD_MAGIC_SEMAPHORE 0x52544C54U
 #define RTOSAL_PTHREAD_MAGIC_QUEUE 0x52544C50U
+#define RTOSAL_PTHREAD_MAGIC_EVENT_FLAGS 0x52544C44U
+#define RTOSAL_PTHREAD_MAGIC_TIMER 0x52544C4CU
+#define RTOSAL_PTHREAD_MAGIC_POOL 0x52544C48U
+
+/* A timer's state. */
+#define RTOSAL_PTHREAD_TIMER_STOPPED 0U
+#define RTOSAL_PTHREAD_TIMER_RUNNING 1U
+#define RTOSAL_PTHREAD_TIMER_DELETED 2U
 
 /** Whether the waited-for state holds, read under the object's lock. */
 typedef bool (*rtosal_pthread_ready_fn)(const void *object);
@@ -104,23 +112,65 @@ static bool pair_destroy(pthread_mutex_t *mutex, pthread_cond_t *cond)
   return cond_done && mutex_done;
 }
 
-/* The time @p ms from now on RTOSAL_PTHREAD_CLOCK; false if the clock can't be read. */
-static bool deadline_after(uint32_t ms, struct timespec *deadline)
+/* Now on CLOCK_MONOTONIC, in nanoseconds; false if the clock can't be read. */
+static bool mono_now_ns(uint64_t *ns)
 {
-  bool ready = (clock_gettime(RTOSAL_PTHREAD_CLOCK, deadline) == 0);
+  struct timespec now;
+  bool ready = (clock_gettime(CLOCK_MONOTONIC, &now) == 0);
 
   if (ready)
   {
-    deadline->tv_sec += (time_t)(ms / 1000U);
-    deadline->tv_nsec += (long)(ms % 1000U) * 1000000L;
-    if (deadline->tv_nsec >= 1000000000L)
-    {
-      deadline->tv_sec += 1;
-      deadline->tv_nsec -= 1000000000L;
-    }
+    *ns = ((uint64_t)now.tv_sec * 1000000000U) + (uint64_t)now.tv_nsec;
   }
 
   return ready;
+}
+
+/* The time @p ms from now on CLOCK_MONOTONIC, in nanoseconds; false if the clock can't be
+ * read. */
+static bool deadline_after(uint32_t ms, uint64_t *deadline_ns)
+{
+  bool ready = mono_now_ns(deadline_ns);
+
+  if (ready)
+  {
+    *deadline_ns += (uint64_t)ms * 1000000U;
+  }
+
+  return ready;
+}
+
+/* One timed wait on @p cond, until @p deadline_ns on CLOCK_MONOTONIC. macOS's condition
+ * variables run on CLOCK_REALTIME: the time left is added to it at each wait, and a timeout
+ * before the deadline (the wall clock stepped forward) counts as a wake-up, so the caller
+ * checks its state and waits again for the rest. */
+static int timed_wait(pthread_cond_t *cond, pthread_mutex_t *mutex, uint64_t deadline_ns)
+{
+  struct timespec at;
+  int rc = EINVAL;
+#if defined(__APPLE__)
+  uint64_t now = 0U;
+
+  if (mono_now_ns(&now) && (clock_gettime(CLOCK_REALTIME, &at) == 0))
+  {
+    uint64_t left = (deadline_ns > now) ? (deadline_ns - now) : 0U;
+    uint64_t nsec = (uint64_t)at.tv_nsec + (left % 1000000000U);
+
+    at.tv_sec += (time_t)(left / 1000000000U) + (time_t)(nsec / 1000000000U);
+    at.tv_nsec = (long)(nsec % 1000000000U);
+    rc = pthread_cond_timedwait(cond, mutex, &at);
+    if ((rc == ETIMEDOUT) && mono_now_ns(&now) && (now < deadline_ns))
+    {
+      rc = 0; /* early: the wall clock jumped */
+    }
+  }
+#else
+  at.tv_sec = (time_t)(deadline_ns / 1000000000U);
+  at.tv_nsec = (long)(deadline_ns % 1000000000U);
+  rc = pthread_cond_timedwait(cond, mutex, &at);
+#endif
+
+  return rc;
 }
 
 /* With @p mutex held: true once ready(object) holds, waiting on @p cond up to @p ms for it
@@ -135,7 +185,7 @@ static bool wait_until(pthread_cond_t *cond, pthread_mutex_t *mutex, uint32_t *w
 
   if (!ok && (ms != RTOSAL_NO_WAIT))
   {
-    struct timespec deadline;
+    uint64_t deadline = 0U;
     bool forever = (ms == RTOSAL_WAIT_FOREVER);
     int rc = 0;
 
@@ -152,7 +202,7 @@ static bool wait_until(pthread_cond_t *cond, pthread_mutex_t *mutex, uint32_t *w
       }
       else
       {
-        rc = pthread_cond_timedwait(cond, mutex, &deadline);
+        rc = timed_wait(cond, mutex, deadline);
       }
       if ((rc == 0) || (rc == ETIMEDOUT))
       {
@@ -160,6 +210,55 @@ static bool wait_until(pthread_cond_t *cond, pthread_mutex_t *mutex, uint32_t *w
       }
     }
     *waiters -= 1U;
+  }
+
+  return ok;
+}
+
+/* A flag wait: the flags (read under their object's lock), the bits and the mode. */
+typedef struct
+{
+  const uint32_t *value;
+  uint32_t bits;
+  uint32_t mode;
+} flags_wait_t;
+
+/* Whether any (RTOSAL_FLAGS_ANY) or all (RTOSAL_FLAGS_ALL) of the bits are set. */
+static bool flags_hold(const void *object)
+{
+  const flags_wait_t *wait = (const flags_wait_t *)object;
+  uint32_t set = *wait->value & wait->bits;
+
+  return ((wait->mode & RTOSAL_FLAGS_ALL) != 0U) ? (set == wait->bits) : (set != 0U);
+}
+
+/* A flag wait's arguments: some bits, and no mode bit but ALL and CLEAR. */
+static bool flags_args_valid(uint32_t bits, uint32_t mode)
+{
+  return (bits != 0U) && ((mode & ~(RTOSAL_FLAGS_ALL | RTOSAL_FLAGS_CLEAR)) == 0U);
+}
+
+/* With @p mutex held: wait_until() the flags in *value hold for @p bits and @p mode; then
+ * *got = *value & bits, and with RTOSAL_FLAGS_CLEAR those bits are cleared (by this waiter
+ * alone). *got stays as it is on false. */
+static bool flags_take(pthread_cond_t *cond, pthread_mutex_t *mutex, uint32_t *value,
+                       uint32_t *waiters, uint32_t bits, uint32_t mode, uint32_t ms,
+                       uint32_t *got)
+{
+  flags_wait_t wait;
+  bool ok;
+
+  wait.value = value;
+  wait.bits = bits;
+  wait.mode = mode;
+  ok = wait_until(cond, mutex, waiters, ms, flags_hold, &wait);
+  if (ok)
+  {
+    *got = *value & bits;
+    if ((mode & RTOSAL_FLAGS_CLEAR) != 0U)
+    {
+      *value &= ~bits;
+    }
   }
 
   return ok;
@@ -383,7 +482,7 @@ void rtosal_pthread_wake(void *wake)
 
 bool rtosal_pthread_wait(rtosal_pthread_wake_t *wake, uint32_t ms)
 {
-  struct timespec deadline;
+  uint64_t deadline = 0U;
   bool woken = false;
 
   if ((wake != NULL) && deadline_after((ms == 0U) ? 1U : ms, &deadline) &&
@@ -395,7 +494,7 @@ bool rtosal_pthread_wait(rtosal_pthread_wake_t *wake, uint32_t ms)
      * wait (false, the flag left as it is). */
     while (!wake->pending && (rc == 0))
     {
-      rc = pthread_cond_timedwait(&wake->cond, &wake->mutex, &deadline);
+      rc = timed_wait(&wake->cond, &wake->mutex, deadline);
     }
     if ((rc == 0) || (rc == ETIMEDOUT))
     {
@@ -863,11 +962,31 @@ static bool priority_in_range(int policy, int priority)
   return (lowest != -1) && (highest != -1) && (priority >= lowest) && (priority <= highest);
 }
 
-/* Every OpenRTOSAL thread starts here: its record in the key, the entry, then ended. */
+/* The thread's id in its record, under the record's lock: the thread stores it at its start
+ * and its creator once pthread_create() returns, which may be later (both the same id). */
+static void thread_store_id(rtosal_pthread_thread_t *thread, pthread_t id)
+{
+  if (pthread_mutex_lock(&thread->lock) == 0)
+  {
+    thread->id = id;
+    (void)pthread_mutex_unlock(&thread->lock);
+  }
+}
+
+/* With the record's lock held: whether the caller is the record's thread (not from self(),
+ * which is NULL in the thread if its key couldn't be set). */
+static bool thread_is_caller(const rtosal_pthread_thread_t *thread)
+{
+  return pthread_equal(pthread_self(), thread->id) != 0;
+}
+
+/* Every OpenRTOSAL thread starts here: its id, its record in the key, the entry, then
+ * ended. */
 static void *thread_start(void *arg)
 {
   rtosal_pthread_thread_t *thread = (rtosal_pthread_thread_t *)arg;
 
+  thread_store_id(thread, pthread_self());
   (void)pthread_setspecific(s_key, thread); /* on failure self() is NULL in this thread */
   thread->entry(thread->arg);
   if (pthread_mutex_lock(&thread->lock) == 0)
@@ -920,6 +1039,7 @@ static rtosal_pthread_thread_t *thread_start_in(rtosal_pthread_thread_t *storage
 {
   rtosal_pthread_thread_t *thread = NULL;
   pthread_attr_t attr;
+  pthread_t id;
 
   if (key_ready() && pair_init(&storage->lock, &storage->cond))
   {
@@ -930,8 +1050,11 @@ static rtosal_pthread_thread_t *thread_start_in(rtosal_pthread_thread_t *storage
         storage->entry = entry;
         storage->arg = arg;
         storage->ended = false;
-        if (pthread_create(&storage->id, &attr, thread_start, storage) == 0)
+        storage->flags = 0U;
+        storage->flag_waiters = 0U;
+        if (pthread_create(&id, &attr, thread_start, storage) == 0)
         {
+          thread_store_id(storage, id);
           thread = storage;
         }
       }
@@ -994,14 +1117,14 @@ bool rtosal_pthread_thread_delete_static(rtosal_pthread_thread_t *thread)
 {
   bool done = false;
 
-  if ((thread != NULL) && (thread != rtosal_pthread_thread_self()) &&
-      (pthread_mutex_lock(&thread->lock) == 0))
+  if ((thread != NULL) && (pthread_mutex_lock(&thread->lock) == 0))
   {
-    bool ended = thread->ended;
+    bool ended = thread->ended && !thread_is_caller(thread);
+    pthread_t id = thread->id;
 
     (void)pthread_mutex_unlock(&thread->lock);
     /* Only once it has ended: a thread can't be stopped safely. The one pthread_join(). */
-    if (ended && (pthread_join(thread->id, NULL) == 0))
+    if (ended && (pthread_join(id, NULL) == 0))
     {
       done = pair_destroy(&thread->lock, &thread->cond);
     }
@@ -1026,16 +1149,18 @@ bool rtosal_pthread_thread_join(rtosal_pthread_thread_t *thread)
 {
   bool joined = false;
 
-  if ((thread != NULL) && (thread != rtosal_pthread_thread_self()) &&
-      (pthread_mutex_lock(&thread->lock) == 0))
+  if ((thread != NULL) && (pthread_mutex_lock(&thread->lock) == 0))
   {
-    int rc = 0;
-
-    while (!thread->ended && (rc == 0))
+    if (!thread_is_caller(thread)) /* joining itself would never return */
     {
-      rc = pthread_cond_wait(&thread->cond, &thread->lock);
+      int rc = 0;
+
+      while (!thread->ended && (rc == 0))
+      {
+        rc = pthread_cond_wait(&thread->cond, &thread->lock);
+      }
+      joined = thread->ended;
     }
-    joined = thread->ended;
     (void)pthread_mutex_unlock(&thread->lock);
   }
 
@@ -1058,14 +1183,13 @@ bool rtosal_pthread_thread_set_priority(rtosal_pthread_thread_t *thread, int pri
 {
   bool done = false;
 
-  if (thread != NULL)
+  if ((thread != NULL) && (pthread_mutex_lock(&thread->lock) == 0))
   {
     struct sched_param param;
     int policy = 0;
-    /* Inside the thread its own id comes from pthread_self(): the creator writes thread->id,
-     * perhaps only after the thread has started. */
-    pthread_t id = (thread == rtosal_pthread_thread_self()) ? pthread_self() : thread->id;
+    pthread_t id = thread->id; /* stored by the creator, or by the thread at its start */
 
+    (void)pthread_mutex_unlock(&thread->lock);
     (void)memset(&param, 0, sizeof(param));
     if ((pthread_getschedparam(id, &policy, &param) == 0) &&
         priority_in_range(policy, priority))
@@ -1076,4 +1200,751 @@ bool rtosal_pthread_thread_set_priority(rtosal_pthread_thread_t *thread, int pri
   }
 
   return done;
+}
+
+/* ------------------------------------------------------------------------------------- */
+/*  Time                                                                                  */
+/* ------------------------------------------------------------------------------------- */
+
+uint64_t rtosal_pthread_time_ms64(void)
+{
+  struct timespec now;
+  uint64_t ms = 0U;
+
+  if (clock_gettime(CLOCK_MONOTONIC, &now) == 0)
+  {
+    ms = ((uint64_t)now.tv_sec * 1000U) + ((uint64_t)now.tv_nsec / 1000000U);
+  }
+
+  return ms;
+}
+
+uint32_t rtosal_pthread_time_ms(void)
+{
+  return (uint32_t)rtosal_pthread_time_ms64(); /* modulo 2^32 */
+}
+
+/* ------------------------------------------------------------------------------------- */
+/*  Event flags                                                                           */
+/* ------------------------------------------------------------------------------------- */
+
+rtosal_pthread_event_flags_t *rtosal_pthread_event_flags_create_static(
+    rtosal_pthread_event_flags_t *storage)
+{
+  rtosal_pthread_event_flags_t *flags = NULL;
+
+  if (storage != NULL)
+  {
+    (void)memset(storage, 0, sizeof(*storage));
+    if (pair_init(&storage->lock, &storage->cond))
+    {
+      storage->magic = RTOSAL_PTHREAD_MAGIC_EVENT_FLAGS;
+      flags = storage;
+    }
+  }
+
+  return flags;
+}
+
+bool rtosal_pthread_event_flags_delete_static(rtosal_pthread_event_flags_t *flags)
+{
+  bool done = false;
+
+  if (has_magic(flags, RTOSAL_PTHREAD_MAGIC_EVENT_FLAGS) &&
+      (pthread_mutex_lock(&flags->lock) == 0))
+  {
+    bool idle = (flags->waiters == 0U);
+
+    if (idle)
+    {
+      flags->magic = 0U;
+    }
+    (void)pthread_mutex_unlock(&flags->lock);
+    if (idle)
+    {
+      done = pair_destroy(&flags->lock, &flags->cond);
+    }
+  }
+
+  return done;
+}
+
+rtosal_pthread_event_flags_t *rtosal_pthread_event_flags_create_heap(void)
+{
+  rtosal_pthread_event_flags_t *memory =
+      (rtosal_pthread_event_flags_t *)malloc(sizeof(rtosal_pthread_event_flags_t));
+  rtosal_pthread_event_flags_t *flags = rtosal_pthread_event_flags_create_static(memory);
+
+  if ((flags == NULL) && (memory != NULL))
+  {
+    free(memory);
+  }
+
+  return flags;
+}
+
+bool rtosal_pthread_event_flags_delete_heap(rtosal_pthread_event_flags_t *flags)
+{
+  bool done = rtosal_pthread_event_flags_delete_static(flags);
+
+  if (done)
+  {
+    free(flags);
+  }
+
+  return done;
+}
+
+bool rtosal_pthread_event_flags_set(rtosal_pthread_event_flags_t *flags, uint32_t bits)
+{
+  bool done = false;
+
+  if ((bits != 0U) && has_magic(flags, RTOSAL_PTHREAD_MAGIC_EVENT_FLAGS) &&
+      (pthread_mutex_lock(&flags->lock) == 0))
+  {
+    flags->bits |= bits;
+    if (flags->waiters > 0U)
+    {
+      (void)pthread_cond_broadcast(&flags->cond); /* each waiter checks its own bits */
+    }
+    done = true;
+    (void)pthread_mutex_unlock(&flags->lock);
+  }
+
+  return done;
+}
+
+bool rtosal_pthread_event_flags_clear(rtosal_pthread_event_flags_t *flags, uint32_t bits)
+{
+  bool done = false;
+
+  if ((bits != 0U) && has_magic(flags, RTOSAL_PTHREAD_MAGIC_EVENT_FLAGS) &&
+      (pthread_mutex_lock(&flags->lock) == 0))
+  {
+    flags->bits &= ~bits;
+    done = true;
+    (void)pthread_mutex_unlock(&flags->lock);
+  }
+
+  return done;
+}
+
+uint32_t rtosal_pthread_event_flags_get(rtosal_pthread_event_flags_t *flags)
+{
+  uint32_t bits = 0U;
+
+  if (has_magic(flags, RTOSAL_PTHREAD_MAGIC_EVENT_FLAGS) &&
+      (pthread_mutex_lock(&flags->lock) == 0))
+  {
+    bits = flags->bits;
+    (void)pthread_mutex_unlock(&flags->lock);
+  }
+
+  return bits;
+}
+
+bool rtosal_pthread_event_flags_wait(rtosal_pthread_event_flags_t *flags, uint32_t bits,
+                                     uint32_t mode, uint32_t ms, uint32_t *got)
+{
+  uint32_t taken = 0U;
+  bool ok = false;
+
+  if (flags_args_valid(bits, mode) && has_magic(flags, RTOSAL_PTHREAD_MAGIC_EVENT_FLAGS) &&
+      (pthread_mutex_lock(&flags->lock) == 0))
+  {
+    ok = flags_take(&flags->cond, &flags->lock, &flags->bits, &flags->waiters, bits, mode, ms,
+                    &taken);
+    (void)pthread_mutex_unlock(&flags->lock);
+  }
+  if (got != NULL)
+  {
+    *got = taken;
+  }
+
+  return ok;
+}
+
+/* ------------------------------------------------------------------------------------- */
+/*  Thread flags: in the thread's record, under its lock                                 */
+/* ------------------------------------------------------------------------------------- */
+
+bool rtosal_pthread_thread_flags_set(rtosal_pthread_thread_t *thread, uint32_t bits)
+{
+  bool done = false;
+
+  if ((thread != NULL) && (bits != 0U) && (pthread_mutex_lock(&thread->lock) == 0))
+  {
+    thread->flags |= bits;
+    if (thread->flag_waiters > 0U)
+    {
+      (void)pthread_cond_broadcast(&thread->cond); /* the cond is shared with the joiners */
+    }
+    done = true;
+    (void)pthread_mutex_unlock(&thread->lock);
+  }
+
+  return done;
+}
+
+bool rtosal_pthread_thread_flags_wait(uint32_t bits, uint32_t mode, uint32_t ms,
+                                      uint32_t *got)
+{
+  rtosal_pthread_thread_t *self = NULL;
+  uint32_t taken = 0U;
+  bool ok = false;
+
+  if (flags_args_valid(bits, mode))
+  {
+    self = rtosal_pthread_thread_self();
+  }
+  if ((self != NULL) && (pthread_mutex_lock(&self->lock) == 0))
+  {
+    ok = flags_take(&self->cond, &self->lock, &self->flags, &self->flag_waiters, bits, mode, ms,
+                    &taken);
+    (void)pthread_mutex_unlock(&self->lock);
+  }
+  if (got != NULL)
+  {
+    *got = taken;
+  }
+
+  return ok;
+}
+
+bool rtosal_pthread_thread_flags_clear(uint32_t bits)
+{
+  rtosal_pthread_thread_t *self = (bits != 0U) ? rtosal_pthread_thread_self() : NULL;
+  bool done = false;
+
+  if ((self != NULL) && (pthread_mutex_lock(&self->lock) == 0))
+  {
+    self->flags &= ~bits;
+    done = true;
+    (void)pthread_mutex_unlock(&self->lock);
+  }
+
+  return done;
+}
+
+uint32_t rtosal_pthread_thread_flags_get(void)
+{
+  rtosal_pthread_thread_t *self = rtosal_pthread_thread_self();
+  uint32_t flags = 0U;
+
+  if ((self != NULL) && (pthread_mutex_lock(&self->lock) == 0))
+  {
+    flags = self->flags;
+    (void)pthread_mutex_unlock(&self->lock);
+  }
+
+  return flags;
+}
+
+/* ------------------------------------------------------------------------------------- */
+/*  Timers: a thread per timer, waiting for its deadline on a condition variable        */
+/* ------------------------------------------------------------------------------------- */
+
+/* The absolute time of @p deadline_ms (rtosal_pthread_time_ms64()'s clock) on the condition
+ * variables' clock. macOS's is CLOCK_REALTIME: the time left is added to it, at each wait. */
+static bool timer_deadline_at(uint64_t deadline_ms, struct timespec *at)
+{
+#if defined(__APPLE__)
+  uint64_t now = rtosal_pthread_time_ms64();
+  uint64_t left = (deadline_ms > now) ? (deadline_ms - now) : 0U;
+  bool ready = (clock_gettime(CLOCK_REALTIME, at) == 0);
+
+  if (ready)
+  {
+    at->tv_sec += (time_t)(left / 1000U);
+    at->tv_nsec += (long)(left % 1000U) * 1000000L;
+    if (at->tv_nsec >= 1000000000L)
+    {
+      at->tv_sec += 1;
+      at->tv_nsec -= 1000000000L;
+    }
+  }
+#else
+  bool ready = true;
+
+  at->tv_sec = (time_t)(deadline_ms / 1000U);
+  at->tv_nsec = (long)(deadline_ms % 1000U) * 1000000L;
+#endif
+
+  return ready;
+}
+
+/* True when the caller is the timer's own thread (its callback). */
+static bool timer_is_own_thread(const rtosal_pthread_timer_t *timer)
+{
+  return pthread_equal(pthread_self(), timer->thread) != 0;
+}
+
+/* With the lock held, the deadline due: one call of fn, the lock released around it. A
+ * one-shot is stopped first; a periodic timer's deadline moves one period on afterwards,
+ * unless a start, stop or set_period came meanwhile (the generation changed). False if the
+ * lock can't be taken again. */
+static bool timer_call(rtosal_pthread_timer_t *timer)
+{
+  const uint32_t generation = timer->generation;
+  bool held;
+
+  if (!timer->periodic)
+  {
+    timer->state = RTOSAL_PTHREAD_TIMER_STOPPED;
+  }
+  timer->in_callback = true;
+  (void)pthread_mutex_unlock(&timer->lock);
+  timer->fn(timer->arg); /* fn and arg never change after create */
+  held = (pthread_mutex_lock(&timer->lock) == 0);
+  if (held)
+  {
+    timer->in_callback = false;
+    if (timer->periodic && (timer->generation == generation))
+    {
+      timer->next_deadline += timer->period; /* a late call catches up */
+    }
+    (void)pthread_cond_broadcast(&timer->cond); /* stop() may wait for this call */
+  }
+
+  return held;
+}
+
+/* With the lock held: wait until the deadline while running, else until a change. False on
+ * an error (the timer's thread then ends). */
+static bool timer_sleep(rtosal_pthread_timer_t *timer)
+{
+  int rc;
+
+  if (timer->state == RTOSAL_PTHREAD_TIMER_RUNNING)
+  {
+    struct timespec at;
+
+    rc = timer_deadline_at(timer->next_deadline, &at) ?
+             pthread_cond_timedwait(&timer->cond, &timer->lock, &at) :
+             EINVAL;
+  }
+  else
+  {
+    rc = pthread_cond_wait(&timer->cond, &timer->lock);
+  }
+
+  return (rc == 0) || (rc == ETIMEDOUT);
+}
+
+/* The timer's thread: calls fn at each deadline while running, until deleted. */
+static void *timer_main(void *arg)
+{
+  rtosal_pthread_timer_t *timer = (rtosal_pthread_timer_t *)arg;
+  bool held = (pthread_mutex_lock(&timer->lock) == 0);
+  bool alive = held;
+
+  while (alive && (timer->state != RTOSAL_PTHREAD_TIMER_DELETED))
+  {
+    if ((timer->state == RTOSAL_PTHREAD_TIMER_RUNNING) &&
+        (rtosal_pthread_time_ms64() >= timer->next_deadline))
+    {
+      held = timer_call(timer);
+      alive = held;
+    }
+    else
+    {
+      alive = timer_sleep(timer);
+    }
+  }
+  if (held)
+  {
+    (void)pthread_mutex_unlock(&timer->lock);
+  }
+
+  return NULL;
+}
+
+rtosal_pthread_timer_t *rtosal_pthread_timer_create_static(rtosal_pthread_timer_t *storage,
+                                                           rtosal_timer_fn_t fn, void *arg,
+                                                           uint32_t period_ms, bool periodic)
+{
+  rtosal_pthread_timer_t *timer = NULL;
+
+  if ((storage != NULL) && (fn != NULL) && (period_ms > 0U))
+  {
+    (void)memset(storage, 0, sizeof(*storage));
+    if (pair_init(&storage->lock, &storage->cond))
+    {
+      storage->fn = fn;
+      storage->arg = arg;
+      storage->period = period_ms;
+      storage->periodic = periodic;
+      storage->state = RTOSAL_PTHREAD_TIMER_STOPPED;
+      storage->magic = RTOSAL_PTHREAD_MAGIC_TIMER;
+      if (pthread_create(&storage->thread, NULL, timer_main, storage) == 0)
+      {
+        timer = storage;
+      }
+      else
+      {
+        storage->magic = 0U;
+        (void)pair_destroy(&storage->lock, &storage->cond); /* undo what was set up */
+      }
+    }
+  }
+
+  return timer;
+}
+
+bool rtosal_pthread_timer_delete_static(rtosal_pthread_timer_t *timer)
+{
+  bool done = false;
+
+  if (has_magic(timer, RTOSAL_PTHREAD_MAGIC_TIMER) && (pthread_mutex_lock(&timer->lock) == 0))
+  {
+    bool go = (timer->waiters == 0U) && !timer_is_own_thread(timer);
+
+    if (go)
+    {
+      timer->magic = 0U; /* later calls fail the check */
+      timer->state = RTOSAL_PTHREAD_TIMER_DELETED;
+      timer->generation++;
+      (void)pthread_cond_broadcast(&timer->cond); /* before the lock is released */
+    }
+    (void)pthread_mutex_unlock(&timer->lock);
+    /* The thread ends after a call in flight; then nothing uses the timer. */
+    if (go && (pthread_join(timer->thread, NULL) == 0))
+    {
+      done = pair_destroy(&timer->lock, &timer->cond);
+    }
+  }
+
+  return done;
+}
+
+rtosal_pthread_timer_t *rtosal_pthread_timer_create_heap(rtosal_timer_fn_t fn, void *arg,
+                                                         uint32_t period_ms, bool periodic)
+{
+  rtosal_pthread_timer_t *timer = NULL;
+
+  if ((fn != NULL) && (period_ms > 0U))
+  {
+    rtosal_pthread_timer_t *memory =
+        (rtosal_pthread_timer_t *)malloc(sizeof(rtosal_pthread_timer_t));
+
+    timer = rtosal_pthread_timer_create_static(memory, fn, arg, period_ms, periodic);
+    if ((timer == NULL) && (memory != NULL))
+    {
+      free(memory);
+    }
+  }
+
+  return timer;
+}
+
+bool rtosal_pthread_timer_delete_heap(rtosal_pthread_timer_t *timer)
+{
+  bool done = rtosal_pthread_timer_delete_static(timer);
+
+  if (done)
+  {
+    free(timer);
+  }
+
+  return done;
+}
+
+bool rtosal_pthread_timer_start(rtosal_pthread_timer_t *timer)
+{
+  bool done = false;
+
+  if (has_magic(timer, RTOSAL_PTHREAD_MAGIC_TIMER) && (pthread_mutex_lock(&timer->lock) == 0))
+  {
+    if (timer->state != RTOSAL_PTHREAD_TIMER_DELETED)
+    {
+      timer->next_deadline = rtosal_pthread_time_ms64() + timer->period;
+      timer->state = RTOSAL_PTHREAD_TIMER_RUNNING;
+      timer->generation++;
+      (void)pthread_cond_broadcast(&timer->cond); /* before the lock is released */
+      done = true;
+    }
+    (void)pthread_mutex_unlock(&timer->lock);
+  }
+
+  return done;
+}
+
+bool rtosal_pthread_timer_stop(rtosal_pthread_timer_t *timer)
+{
+  bool done = false;
+
+  if (has_magic(timer, RTOSAL_PTHREAD_MAGIC_TIMER) && (pthread_mutex_lock(&timer->lock) == 0))
+  {
+    if (timer->state != RTOSAL_PTHREAD_TIMER_DELETED)
+    {
+      int rc = 0;
+
+      timer->state = RTOSAL_PTHREAD_TIMER_STOPPED;
+      timer->generation++;
+      (void)pthread_cond_broadcast(&timer->cond); /* before the lock is released */
+      /* A call in flight ends before stop returns (a one-shot's state already reads
+       * stopped then); its own callback can't wait for itself. */
+      if (!timer_is_own_thread(timer))
+      {
+        timer->waiters++;
+        while (timer->in_callback && (rc == 0))
+        {
+          rc = pthread_cond_wait(&timer->cond, &timer->lock);
+        }
+        timer->waiters--;
+      }
+      done = (rc == 0);
+    }
+    (void)pthread_mutex_unlock(&timer->lock);
+  }
+
+  return done;
+}
+
+bool rtosal_pthread_timer_set_period(rtosal_pthread_timer_t *timer, uint32_t period_ms)
+{
+  bool done = false;
+
+  if ((period_ms > 0U) && has_magic(timer, RTOSAL_PTHREAD_MAGIC_TIMER) &&
+      (pthread_mutex_lock(&timer->lock) == 0))
+  {
+    if (timer->state != RTOSAL_PTHREAD_TIMER_DELETED)
+    {
+      timer->period = period_ms;
+      if (timer->state == RTOSAL_PTHREAD_TIMER_RUNNING)
+      {
+        timer->next_deadline = rtosal_pthread_time_ms64() + period_ms; /* restarts */
+        timer->generation++;
+        (void)pthread_cond_broadcast(&timer->cond); /* before the lock is released */
+      }
+      done = true;
+    }
+    (void)pthread_mutex_unlock(&timer->lock);
+  }
+
+  return done;
+}
+
+bool rtosal_pthread_timer_is_active(rtosal_pthread_timer_t *timer)
+{
+  bool active = false;
+
+  if (has_magic(timer, RTOSAL_PTHREAD_MAGIC_TIMER) && (pthread_mutex_lock(&timer->lock) == 0))
+  {
+    active = (timer->state == RTOSAL_PTHREAD_TIMER_RUNNING);
+    (void)pthread_mutex_unlock(&timer->lock);
+  }
+
+  return active;
+}
+
+/* ------------------------------------------------------------------------------------- */
+/*  Memory pools: a free list through the free blocks                                     */
+/* ------------------------------------------------------------------------------------- */
+
+static bool pool_has_block(const void *object)
+{
+  return ((const rtosal_pthread_pool_t *)object)->free_count > 0U;
+}
+
+/* A block's next free block, kept in its first bytes (memcpy(): any type may have been
+ * there). */
+static void *pool_next(const void *block)
+{
+  void *next = NULL;
+
+  (void)memcpy(&next, block, sizeof(next));
+  return next;
+}
+
+static void pool_set_next(void *block, void *next)
+{
+  (void)memcpy(block, &next, sizeof(next));
+}
+
+/* The stride for @p block_size and the pool's bytes for @p count blocks; false for 0 or
+ * more than UINT32_MAX bytes. */
+static bool pool_sizes(uint32_t block_size, uint32_t count, uint64_t *stride, uint64_t *bytes)
+{
+  bool fit = false;
+
+  if ((block_size > 0U) && (count > 0U))
+  {
+    *stride = RTOSAL_PTHREAD_POOL_STRIDE(block_size);
+    *bytes = *stride * count; /* at most 2^32 * (2^32 - 1): no overflow */
+    fit = (*bytes <= (uint64_t)UINT32_MAX);
+  }
+
+  return fit;
+}
+
+rtosal_pthread_pool_t *rtosal_pthread_pool_create_static(rtosal_pthread_pool_t *storage,
+                                                         rtosal_pthread_pool_word_t *buffer,
+                                                         uint32_t buffer_words,
+                                                         uint32_t block_size, uint32_t count)
+{
+  rtosal_pthread_pool_t *pool = NULL;
+  uint64_t stride = 0U;
+  uint64_t bytes = 0U;
+
+  if ((storage != NULL) && (buffer != NULL) &&
+      (((uintptr_t)buffer % RTOSAL_PTHREAD_POOL_ALIGN) == 0U) &&
+      pool_sizes(block_size, count, &stride, &bytes) &&
+      (((uint64_t)buffer_words * sizeof(rtosal_pthread_pool_word_t)) >= bytes))
+  {
+    (void)memset(storage, 0, sizeof(*storage));
+    if (pair_init(&storage->lock, &storage->cond))
+    {
+      unsigned char *base = (unsigned char *)buffer;
+      uint32_t i;
+
+      for (i = 0U; i < count; i++)
+      {
+        void *next = ((i + 1U) < count) ? (void *)&base[(size_t)stride * (i + 1U)] : NULL;
+
+        pool_set_next(&base[(size_t)stride * i], next);
+      }
+      storage->free_list = base;
+      storage->buffer = base;
+      storage->block_size = (uint32_t)stride;
+      storage->count = count;
+      storage->free_count = count;
+      storage->magic = RTOSAL_PTHREAD_MAGIC_POOL;
+      pool = storage;
+    }
+  }
+
+  return pool;
+}
+
+bool rtosal_pthread_pool_delete_static(rtosal_pthread_pool_t *pool)
+{
+  bool done = false;
+
+  if (has_magic(pool, RTOSAL_PTHREAD_MAGIC_POOL) && (pthread_mutex_lock(&pool->lock) == 0))
+  {
+    bool idle = (pool->waiters == 0U); /* blocks still out are allowed: they become invalid */
+
+    if (idle)
+    {
+      pool->magic = 0U;
+    }
+    (void)pthread_mutex_unlock(&pool->lock);
+    if (idle)
+    {
+      done = pair_destroy(&pool->lock, &pool->cond);
+    }
+  }
+
+  return done;
+}
+
+rtosal_pthread_pool_t *rtosal_pthread_pool_create_heap(uint32_t block_size, uint32_t count)
+{
+  rtosal_pthread_pool_t *pool = NULL;
+  uint64_t stride = 0U;
+  uint64_t bytes = 0U;
+
+  if (pool_sizes(block_size, count, &stride, &bytes))
+  {
+    /* One block: the control block, rounded up to the alignment, then the buffer; malloc()
+     * aligns for any type, so the buffer is aligned too. */
+    const uint64_t head = ((sizeof(rtosal_pthread_pool_t) + RTOSAL_PTHREAD_POOL_ALIGN - 1U) /
+                           RTOSAL_PTHREAD_POOL_ALIGN) * RTOSAL_PTHREAD_POOL_ALIGN;
+    const uint32_t words = RTOSAL_PTHREAD_POOL_WORDS(block_size, count);
+    const uint64_t total = head + ((uint64_t)words * sizeof(rtosal_pthread_pool_word_t));
+
+    if ((total <= (uint64_t)UINT32_MAX) && (total <= (uint64_t)SIZE_MAX))
+    {
+      unsigned char *memory = (unsigned char *)malloc((size_t)total);
+
+      if (memory != NULL)
+      {
+        pool = rtosal_pthread_pool_create_static(
+            (rtosal_pthread_pool_t *)(void *)memory,
+            (rtosal_pthread_pool_word_t *)(void *)&memory[(size_t)head], words, block_size,
+            count);
+        if (pool == NULL)
+        {
+          free(memory);
+        }
+      }
+    }
+  }
+
+  return pool;
+}
+
+bool rtosal_pthread_pool_delete_heap(rtosal_pthread_pool_t *pool)
+{
+  bool done = rtosal_pthread_pool_delete_static(pool);
+
+  if (done)
+  {
+    free(pool);
+  }
+
+  return done;
+}
+
+void *rtosal_pthread_pool_alloc(rtosal_pthread_pool_t *pool, uint32_t ms)
+{
+  void *block = NULL;
+
+  if (has_magic(pool, RTOSAL_PTHREAD_MAGIC_POOL) && (pthread_mutex_lock(&pool->lock) == 0))
+  {
+    if (wait_until(&pool->cond, &pool->lock, &pool->waiters, ms, pool_has_block, pool))
+    {
+      block = pool->free_list;
+      pool->free_list = pool_next(block);
+      pool->free_count--;
+    }
+    (void)pthread_mutex_unlock(&pool->lock);
+  }
+
+  return block;
+}
+
+bool rtosal_pthread_pool_free(rtosal_pthread_pool_t *pool, void *block)
+{
+  bool done = false;
+
+  if ((block != NULL) && has_magic(pool, RTOSAL_PTHREAD_MAGIC_POOL) &&
+      (pthread_mutex_lock(&pool->lock) == 0))
+  {
+    /* Inside the buffer, on a block's start: compared as integers, since a foreign pointer
+     * may point into another object. */
+    const uintptr_t at = (uintptr_t)block;
+    const uintptr_t base = (uintptr_t)pool->buffer;
+    const uint64_t offset = (uint64_t)(at - base);
+
+    if ((at >= base) && (offset < ((uint64_t)pool->block_size * pool->count)) &&
+        ((offset % pool->block_size) == 0U) && (pool->free_count < pool->count))
+    {
+      pool_set_next(block, pool->free_list);
+      pool->free_list = block;
+      pool->free_count++;
+      if (pool->waiters > 0U)
+      {
+        (void)pthread_cond_signal(&pool->cond); /* before the lock is released */
+      }
+      done = true;
+    }
+    (void)pthread_mutex_unlock(&pool->lock);
+  }
+
+  return done;
+}
+
+uint32_t rtosal_pthread_pool_available(rtosal_pthread_pool_t *pool)
+{
+  uint32_t available = 0U;
+
+  if (has_magic(pool, RTOSAL_PTHREAD_MAGIC_POOL) && (pthread_mutex_lock(&pool->lock) == 0))
+  {
+    available = pool->free_count;
+    (void)pthread_mutex_unlock(&pool->lock);
+  }
+
+  return available;
 }

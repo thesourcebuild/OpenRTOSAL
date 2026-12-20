@@ -47,6 +47,26 @@
  *     then false, take with each kind of timeout, a taker woken by another thread's give,
  *     delete false while a thread waits, invalid max and initial, NULL handles.
  * R20 R01 on a recursive mutex, through the recursive lock hook.
+ * R21 time: time_ms and time_ms64 agree, never go back, and follow a 200 ms sleep; the wrap
+ *     rule across 2^32; the internal tick arithmetic on synthetic inputs (time_math_cases.h).
+ * R22 event flags, static and heap: set, get, clear; ANY, ALL and CLEAR waits and what they
+ *     report; a failed ALL | CLEAR poll clears nothing; timeouts; bad bits and modes; NULL
+ *     and ended groups.
+ * R23 event flags across threads: an ANY and an ALL waiter, each woken by its own bits (no
+ *     CLEAR); delete false while they wait; ALL | CLEAR completed by another thread.
+ * R24 timers: a one-shot runs once and stops; given a longer period after it ran it stays
+ *     stopped; periodic calls in a window, never early; none after stop; stop waits for a
+ *     call in flight; an ended timer is refused.
+ * R25 timers: set_period restarts a running timer and keeps a stopped one stopped; from the
+ *     callback, delete is false and stop stops it; no call after delete; bad arguments.
+ * R26 thread flags: ANY and ALL | CLEAR waits woken by the main thread; a no-CLEAR wait, then
+ *     a second wait true at once; an ALL | CLEAR poll with half the bits leaves them set; a
+ *     timeout; bad arguments; false and 0 in a thread OpenRTOSAL didn't create.
+ * R27 memory pools, static and heap: every block handed out once, aligned and apart, then
+ *     NULL (at once, and after 200 ms); a foreign or misaligned pointer is refused; a waiting
+ *     alloc woken by a free; delete false while it waits, allowed with blocks out; a short or
+ *     misaligned buffer, sizes 0 or too big give NULL.
+ * R28 a wake adapter as a timer callback; the gate macros (checked when compiled).
  *
  * R01-R07 run on objects the helpers made; R01 runs a second time on a mutex from the heap.
  * Threads other than the main one never call CHECK: they record their checks under the
@@ -62,6 +82,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 
 #if defined(_WIN32)
 #include "rtosal_win32.h"
@@ -73,6 +94,7 @@
 #include <unistd.h>
 #include "rtosal_pthread.h"
 #endif
+#include "time_math_cases.h"
 
 #define THREADS 4
 #define ADDS 20000
@@ -80,11 +102,46 @@
 #define ITEMS_EACH 2000U
 
 /* The host adapter's names: HOST(queue_send) is rtosal_win32_queue_send or
- * rtosal_pthread_queue_send. */
+ * rtosal_pthread_queue_send; HOST_HAS(TIMER) is RTOSAL_WIN32_HAS_TIMER or
+ * RTOSAL_PTHREAD_HAS_TIMER. */
 #if defined(_WIN32)
 #define HOST(name) rtosal_win32_##name
+#define HOST_HAS(feature) RTOSAL_WIN32_HAS_##feature
+#define HOST_POOL_ALIGN RTOSAL_WIN32_POOL_ALIGN
+#define HOST_POOL_WORDS(block_size, count) RTOSAL_WIN32_POOL_WORDS(block_size, count)
+#define HOST_EVENT_FLAGS_BITS RTOSAL_WIN32_EVENT_FLAGS_BITS
+#define HOST_THREAD_FLAGS_BITS RTOSAL_WIN32_THREAD_FLAGS_BITS
 #else
 #define HOST(name) rtosal_pthread_##name
+#define HOST_HAS(feature) RTOSAL_PTHREAD_HAS_##feature
+#define HOST_POOL_ALIGN RTOSAL_PTHREAD_POOL_ALIGN
+#define HOST_POOL_WORDS(block_size, count) RTOSAL_PTHREAD_POOL_WORDS(block_size, count)
+#define HOST_EVENT_FLAGS_BITS RTOSAL_PTHREAD_EVENT_FLAGS_BITS
+#define HOST_THREAD_FLAGS_BITS RTOSAL_PTHREAD_THREAD_FLAGS_BITS
+#endif
+
+/* R28: the gates. Every feature is declared on the hosts, and no _from_isr function; an
+ * undefined gate trips -Wundef. */
+#if (HOST_HAS(TIME_MS) != 1) || (HOST_HAS(TIME_MS64) != 1) || (HOST_HAS(TIME_MS_FROM_ISR) != 0)
+#error "the host's time gates"
+#endif
+#if (HOST_HAS(EVENT_FLAGS) != 1) || (HOST_HAS(EVENT_FLAGS_STATIC) != 1) ||                  \
+    (HOST_HAS(EVENT_FLAGS_HEAP) != 1) || (HOST_HAS(EVENT_FLAGS_FROM_ISR) != 0)
+#error "the host's event-flag gates"
+#endif
+#if (HOST_HAS(TIMER) != 1) || (HOST_HAS(TIMER_STATIC) != 1) || (HOST_HAS(TIMER_HEAP) != 1)
+#error "the host's timer gates"
+#endif
+#if (HOST_HAS(THREAD_FLAGS) != 1) || (HOST_HAS(THREAD_FLAGS_SELF) != 1) ||                  \
+    (HOST_HAS(THREAD_FLAGS_FROM_ISR) != 0)
+#error "the host's thread-flag gates"
+#endif
+#if (HOST_HAS(POOL) != 1) || (HOST_HAS(POOL_STATIC) != 1) || (HOST_HAS(POOL_HEAP) != 1) ||  \
+    (HOST_HAS(POOL_FROM_ISR) != 0)
+#error "the host's pool gates"
+#endif
+#if (HOST_EVENT_FLAGS_BITS != 0xFFFFFFFFU) || (HOST_THREAD_FLAGS_BITS != 0xFFFFFFFFU)
+#error "the host's usable flag bits"
 #endif
 
 /* ------------------------------------------------------------------------------------- */
@@ -256,6 +313,26 @@ static uint32_t semaphore_waiters(rtosal_win32_semaphore_t *semaphore)
   AcquireSRWLockExclusive(&semaphore->lock);
   waiters = semaphore->waiters;
   ReleaseSRWLockExclusive(&semaphore->lock);
+  return waiters;
+}
+
+static uint32_t event_flags_waiters(rtosal_win32_event_flags_t *flags)
+{
+  uint32_t waiters;
+
+  AcquireSRWLockExclusive(&flags->lock);
+  waiters = flags->waiters;
+  ReleaseSRWLockExclusive(&flags->lock);
+  return waiters;
+}
+
+static uint32_t pool_waiters(rtosal_win32_pool_t *pool)
+{
+  uint32_t waiters;
+
+  AcquireSRWLockExclusive(&pool->lock);
+  waiters = pool->waiters;
+  ReleaseSRWLockExclusive(&pool->lock);
   return waiters;
 }
 #else
@@ -434,6 +511,30 @@ static uint32_t semaphore_waiters(rtosal_pthread_semaphore_t *semaphore)
   {
     waiters = semaphore->waiters;
     (void)pthread_mutex_unlock(&semaphore->lock);
+  }
+  return waiters;
+}
+
+static uint32_t event_flags_waiters(rtosal_pthread_event_flags_t *flags)
+{
+  uint32_t waiters = 0U;
+
+  if (pthread_mutex_lock(&flags->lock) == 0)
+  {
+    waiters = flags->waiters;
+    (void)pthread_mutex_unlock(&flags->lock);
+  }
+  return waiters;
+}
+
+static uint32_t pool_waiters(rtosal_pthread_pool_t *pool)
+{
+  uint32_t waiters = 0U;
+
+  if (pthread_mutex_lock(&pool->lock) == 0)
+  {
+    waiters = pool->waiters;
+    (void)pthread_mutex_unlock(&pool->lock);
   }
   return waiters;
 }
@@ -1543,6 +1644,762 @@ static void test_R19_semaphores(void)
   CHECK(!HOST(semaphore_delete_heap)(NULL));
 }
 
+/* ------------------------------------------------------------------------------------- */
+/*  R21: time                                                                             */
+/* ------------------------------------------------------------------------------------- */
+
+static void test_R21_time(void)
+{
+  volatile uint32_t start = 0xFFFFFFF0U; /* 16 ms before the 32-bit wrap */
+  volatile uint32_t now = 0x00000010U;   /* 16 ms after it */
+  uint64_t a64;
+  uint64_t b64;
+  uint32_t a;
+  uint32_t b;
+  uint64_t t0;
+  uint64_t us;
+  bool monotonic = true;
+  int i;
+
+  printf("R21 time\n");
+  a64 = HOST(time_ms64)();
+  a = HOST(time_ms)();
+  CHECK((uint32_t)(a - (uint32_t)a64) < 1000U); /* the same count, modulo 2^32 */
+  for (i = 0; i < 10000; i++)
+  {
+    b64 = HOST(time_ms64)();
+    monotonic = (b64 >= a64) && monotonic;
+    a64 = b64;
+  }
+  CHECK(monotonic);
+  t0 = host_us();
+  a64 = HOST(time_ms64)();
+  a = HOST(time_ms)();
+  host_sleep_ms(200U);
+  b = HOST(time_ms)();
+  b64 = HOST(time_ms64)();
+  us = host_us() - t0;
+  printf("  200 ms asleep: time_ms64 +%llu, time_ms +%lu, the test's clock %llu us\n",
+         (unsigned long long)(b64 - a64), (unsigned long)(uint32_t)(b - a),
+         (unsigned long long)us);
+  CHECK((b64 - a64) >= 180U);
+  CHECK((b64 - a64) < 5000U);
+  CHECK((uint32_t)(b - a) >= 180U);
+  CHECK((uint32_t)(b - a) < 5000U);
+  CHECK(((b64 - a64) * 1000U) <= (us + 2000U)); /* close to real time */
+  CHECK(us <= (((b64 - a64) * 1000U) + 1000000U));
+  /* The wrap rule: unsigned subtraction across 2^32. */
+  CHECK((uint32_t)(now - start) == 0x20U);
+  CHECK((uint32_t)(now - start) >= 0x20U);
+  CHECK(!((uint32_t)(now - start) >= 0x21U));
+  /* The internal tick arithmetic, under this build's sanitizers. */
+  CHECK(rtosal_time_math_cases() == 0);
+}
+
+/* ------------------------------------------------------------------------------------- */
+/*  R22-R23: event flags                                                                  */
+/* ------------------------------------------------------------------------------------- */
+
+/* R22 on one group, all bits clear; it leaves them clear. */
+static void event_flags_checks(HOST(event_flags_t) *flags)
+{
+  uint32_t got = 99U;
+  uint64_t t0;
+  uint64_t elapsed;
+
+  CHECK(HOST(event_flags_get)(flags) == 0U);
+  CHECK(HOST(event_flags_set)(flags, 0x5U));
+  CHECK(HOST(event_flags_get)(flags) == 0x5U);
+  CHECK(HOST(event_flags_wait)(flags, 0x4U, RTOSAL_FLAGS_ANY, RTOSAL_NO_WAIT, &got) &&
+        (got == 0x4U));
+  CHECK(HOST(event_flags_wait)(flags, 0x6U, RTOSAL_FLAGS_ANY, RTOSAL_NO_WAIT, &got) &&
+        (got == 0x4U)); /* got: the set bits of those waited for */
+  got = 99U;
+  CHECK(!HOST(event_flags_wait)(flags, 0x7U, RTOSAL_FLAGS_ALL, RTOSAL_NO_WAIT, &got) &&
+        (got == 0U));
+  CHECK(HOST(event_flags_wait)(flags, 0x5U, RTOSAL_FLAGS_ALL, RTOSAL_NO_WAIT, &got) &&
+        (got == 0x5U));
+  CHECK(HOST(event_flags_get)(flags) == 0x5U); /* no CLEAR: still set */
+  CHECK(HOST(event_flags_wait)(flags, 0x3U, RTOSAL_FLAGS_ANY | RTOSAL_FLAGS_CLEAR,
+                               RTOSAL_NO_WAIT, &got) && (got == 0x1U));
+  CHECK(HOST(event_flags_get)(flags) == 0x4U); /* only the bits waited for are cleared */
+  CHECK(HOST(event_flags_set)(flags, 0x10U));
+  got = 99U;
+  CHECK(!HOST(event_flags_wait)(flags, 0x30U, RTOSAL_FLAGS_ALL | RTOSAL_FLAGS_CLEAR,
+                                RTOSAL_NO_WAIT, &got) && (got == 0U));
+  CHECK(HOST(event_flags_get)(flags) == 0x14U); /* a failed ALL | CLEAR poll clears nothing */
+  CHECK(HOST(event_flags_wait)(flags, 0x14U, RTOSAL_FLAGS_ALL | RTOSAL_FLAGS_CLEAR, 100U,
+                               NULL)); /* got may be NULL */
+  CHECK(HOST(event_flags_get)(flags) == 0U);
+  CHECK(HOST(event_flags_set)(flags, 0x80000001U));
+  CHECK(HOST(event_flags_clear)(flags, 0x80000000U));
+  CHECK(HOST(event_flags_get)(flags) == 0x1U);
+
+  /* Bad arguments, with bit 0 set: false all the same. */
+  CHECK(!HOST(event_flags_set)(flags, 0U));
+  CHECK(!HOST(event_flags_clear)(flags, 0U));
+  got = 99U;
+  CHECK(!HOST(event_flags_wait)(flags, 0U, RTOSAL_FLAGS_ANY, RTOSAL_NO_WAIT, &got) &&
+        (got == 0U));
+  CHECK(!HOST(event_flags_wait)(flags, 0x1U, 4U, RTOSAL_NO_WAIT, &got));
+  CHECK(!HOST(event_flags_wait)(flags, 0x1U, 0x80000000U | RTOSAL_FLAGS_ALL, RTOSAL_NO_WAIT,
+                                &got));
+  CHECK(HOST(event_flags_get)(flags) == 0x1U);
+  CHECK(HOST(event_flags_clear)(flags, 0x1U));
+
+  /* Timeouts. */
+  t0 = host_us();
+  CHECK(!HOST(event_flags_wait)(flags, 0x1U, RTOSAL_FLAGS_ANY, RTOSAL_NO_WAIT, &got));
+  elapsed = host_us() - t0;
+  CHECK(elapsed < 100000U);
+  t0 = host_us();
+  got = 99U;
+  CHECK(!HOST(event_flags_wait)(flags, 0x1U, RTOSAL_FLAGS_ANY, 200U, &got) && (got == 0U));
+  elapsed = host_us() - t0;
+  printf("  wait, 200 ms: false after %llu us\n", (unsigned long long)elapsed);
+  CHECK(elapsed >= 180000U);
+  CHECK(elapsed < 1200000U);
+}
+
+static void test_R22_event_flags(void)
+{
+  HOST(event_flags_t) storage;
+  HOST(event_flags_t) *flags;
+  HOST(semaphore_t) *semaphore;
+  uint32_t got = 99U;
+
+  printf("R22 event flags\n");
+  flags = HOST(event_flags_create_static)(&storage);
+  CHECK(flags == &storage);
+  event_flags_checks(flags);
+  CHECK(HOST(event_flags_delete_static)(flags));
+  CHECK(!HOST(event_flags_set)(&storage, 1U)); /* ended: refused */
+  CHECK(HOST(event_flags_get)(&storage) == 0U);
+  CHECK(!HOST(event_flags_delete_static)(&storage));
+
+  flags = HOST(event_flags_create_heap)();
+  CHECK(flags != NULL);
+  event_flags_checks(flags);
+  CHECK(HOST(event_flags_delete_heap)(flags));
+
+  CHECK(HOST(event_flags_create_static)(NULL) == NULL);
+  CHECK(!HOST(event_flags_set)(NULL, 1U));
+  CHECK(!HOST(event_flags_clear)(NULL, 1U));
+  CHECK(HOST(event_flags_get)(NULL) == 0U);
+  CHECK(!HOST(event_flags_wait)(NULL, 1U, RTOSAL_FLAGS_ANY, RTOSAL_NO_WAIT, &got) &&
+        (got == 0U));
+  CHECK(!HOST(event_flags_delete_static)(NULL));
+  CHECK(!HOST(event_flags_delete_heap)(NULL));
+  /* Another object isn't event flags: its first bytes hold another value. */
+  semaphore = HOST(semaphore_create_heap)(1U, 1U);
+  CHECK(semaphore != NULL);
+  CHECK(!HOST(event_flags_set)((HOST(event_flags_t) *)(void *)semaphore, 1U));
+  CHECK(HOST(semaphore_delete_heap)(semaphore));
+}
+
+static HOST(event_flags_t) *s_flags;
+
+static void flags_any_waiter(void)
+{
+  uint32_t got = 0U;
+
+  TCHECK(HOST(event_flags_wait)(s_flags, 0x1U, RTOSAL_FLAGS_ANY, RTOSAL_WAIT_FOREVER, &got) &&
+         (got == 0x1U));
+}
+
+static void flags_all_waiter(void)
+{
+  uint32_t got = 0U;
+
+  TCHECK(HOST(event_flags_wait)(s_flags, 0x3U, RTOSAL_FLAGS_ALL, RTOSAL_WAIT_FOREVER, &got) &&
+         (got == 0x3U));
+}
+
+static void late_flags_setter(void)
+{
+  host_sleep_ms(50U);
+  TCHECK(HOST(event_flags_set)(s_flags, 0x10U));
+  host_sleep_ms(50U);
+  TCHECK(HOST(event_flags_set)(s_flags, 0x20U));
+}
+
+static void test_R23_event_flags_threads(void)
+{
+  HOST(event_flags_t) storage;
+  test_thread_t any = {flags_any_waiter, 0};
+  test_thread_t all = {flags_all_waiter, 0};
+  test_thread_t setter = {late_flags_setter, 0};
+  uint32_t got = 0U;
+  int i;
+
+  printf("R23 event flags across threads\n");
+  s_flags = HOST(event_flags_create_static)(&storage);
+  CHECK(s_flags == &storage);
+  CHECK(thread_start(&any));
+  CHECK(thread_start(&all));
+  for (i = 0; (i < 5000) && (event_flags_waiters(s_flags) < 2U); i++)
+  {
+    host_sleep_ms(1U);
+  }
+  CHECK(event_flags_waiters(s_flags) == 2U);
+  CHECK(!HOST(event_flags_delete_static)(s_flags)); /* threads wait */
+  CHECK(HOST(event_flags_set)(s_flags, 0x1U));       /* the ANY waiter's condition only */
+  thread_join(&any);
+  host_sleep_ms(50U);
+  CHECK(event_flags_waiters(s_flags) == 1U); /* the ALL waiter still waits */
+  CHECK(HOST(event_flags_set)(s_flags, 0x2U));
+  thread_join(&all);
+  collect_thread_checks();
+  CHECK(HOST(event_flags_get)(s_flags) == 0x3U); /* no CLEAR: nobody cleared */
+  CHECK(HOST(event_flags_clear)(s_flags, 0x3U));
+
+  /* ALL | CLEAR, waiting forever, the bits set one at a time by another thread. */
+  CHECK(thread_start(&setter));
+  CHECK(HOST(event_flags_wait)(s_flags, 0x30U, RTOSAL_FLAGS_ALL | RTOSAL_FLAGS_CLEAR,
+                               RTOSAL_WAIT_FOREVER, &got) && (got == 0x30U));
+  thread_join(&setter);
+  collect_thread_checks();
+  CHECK(HOST(event_flags_get)(s_flags) == 0U);
+  CHECK(HOST(event_flags_delete_static)(s_flags));
+}
+
+/* ------------------------------------------------------------------------------------- */
+/*  R24-R25: timers                                                                       */
+/* ------------------------------------------------------------------------------------- */
+
+/* What a timer's callback saw and does; written under the test's lock. */
+typedef struct
+{
+  HOST(timer_t) *timer; /* its own timer, for the calls from inside */
+  int calls;
+  int stop_at;          /* the call that stops its own timer (0: none) */
+  bool try_delete;      /* each call tries to delete its own timer */
+  int delete_true;      /* how many of those returned true */
+  int stop_false;
+  uint32_t sleep_ms;    /* how long each call takes */
+  bool finished;        /* the last call has returned */
+} timer_seen_t;
+
+static void timer_seen_reset(timer_seen_t *seen, HOST(timer_t) *timer)
+{
+  test_lock();
+  seen->timer = timer;
+  seen->calls = 0;
+  seen->stop_at = 0;
+  seen->try_delete = false;
+  seen->delete_true = 0;
+  seen->stop_false = 0;
+  seen->sleep_ms = 0U;
+  seen->finished = false;
+  test_unlock();
+}
+
+static void timer_fn(void *arg)
+{
+  timer_seen_t *seen = (timer_seen_t *)arg;
+  HOST(timer_t) *timer;
+  bool try_delete;
+  uint32_t sleep_ms;
+  int calls;
+  int stop_at;
+
+  test_lock();
+  seen->calls++;
+  seen->finished = false;
+  calls = seen->calls;
+  timer = seen->timer;
+  stop_at = seen->stop_at;
+  try_delete = seen->try_delete;
+  sleep_ms = seen->sleep_ms;
+  test_unlock();
+  if (try_delete && HOST(timer_delete_static)(timer))
+  {
+    test_lock();
+    seen->delete_true++;
+    test_unlock();
+  }
+  if ((stop_at == calls) && !HOST(timer_stop)(timer))
+  {
+    test_lock();
+    seen->stop_false++;
+    test_unlock();
+  }
+  if (sleep_ms > 0U)
+  {
+    host_sleep_ms(sleep_ms);
+  }
+  test_lock();
+  seen->finished = true;
+  test_unlock();
+}
+
+static int timer_calls(const timer_seen_t *seen)
+{
+  int calls;
+
+  test_lock();
+  calls = seen->calls;
+  test_unlock();
+  return calls;
+}
+
+static bool timer_finished(const timer_seen_t *seen)
+{
+  bool finished;
+
+  test_lock();
+  finished = seen->finished;
+  test_unlock();
+  return finished;
+}
+
+/* Waits (a test may) until the callback has run @p calls times, or @p limit_ms has passed. */
+static bool wait_for_calls(const timer_seen_t *seen, int calls, uint32_t limit_ms)
+{
+  uint64_t t0 = host_us();
+
+  while ((timer_calls(seen) < calls) && ((host_us() - t0) < ((uint64_t)limit_ms * 1000U)))
+  {
+    host_sleep_ms(2U);
+  }
+  return timer_calls(seen) >= calls;
+}
+
+static void test_R24_timers(void)
+{
+  HOST(timer_t) storage;
+  HOST(timer_t) *timer;
+  timer_seen_t seen;
+  uint64_t t0;
+  uint64_t elapsed;
+  int calls;
+
+  printf("R24 timers: one-shot, periodic, stop\n");
+  timer_seen_reset(&seen, &storage);
+  timer = HOST(timer_create_static)(&storage, timer_fn, &seen, 50U, false);
+  CHECK(timer == &storage);
+  CHECK(!HOST(timer_is_active)(timer)); /* created stopped */
+  host_sleep_ms(120U);
+  CHECK(timer_calls(&seen) == 0);
+  CHECK(HOST(timer_start)(timer));
+  CHECK(HOST(timer_is_active)(timer));
+  CHECK(wait_for_calls(&seen, 1, 5000U));
+  host_sleep_ms(200U);
+  CHECK(timer_calls(&seen) == 1);       /* a one-shot runs once */
+  CHECK(!HOST(timer_is_active)(timer)); /* and has stopped */
+  CHECK(HOST(timer_stop)(timer));       /* stopping a stopped timer: true */
+  /* A one-shot that has run, given a longer period: still not active, and no call. */
+  CHECK(HOST(timer_set_period)(timer, 300U));
+  CHECK(!HOST(timer_is_active)(timer));
+  host_sleep_ms(400U);
+  CHECK(timer_calls(&seen) == 1);
+  CHECK(!HOST(timer_is_active)(timer));
+  /* Started again: one more call, after the new period, never early. */
+  t0 = host_us();
+  CHECK(HOST(timer_start)(timer));
+  CHECK(wait_for_calls(&seen, 2, 5000U));
+  elapsed = host_us() - t0;
+  CHECK(elapsed >= 280000U);
+  CHECK(HOST(timer_delete_static)(timer));
+  CHECK(!HOST(timer_start)(&storage)); /* ended: refused */
+  CHECK(!HOST(timer_stop)(&storage));
+  CHECK(!HOST(timer_set_period)(&storage, 10U));
+  CHECK(!HOST(timer_is_active)(&storage));
+  CHECK(!HOST(timer_delete_static)(&storage));
+
+  /* Periodic, from the heap: a call every period while it runs, none after stop. */
+  timer_seen_reset(&seen, NULL);
+  timer = HOST(timer_create_heap)(timer_fn, &seen, 20U, true);
+  CHECK(timer != NULL);
+  t0 = host_us();
+  CHECK(HOST(timer_start)(timer));
+  host_sleep_ms(500U);
+  CHECK(HOST(timer_stop)(timer));
+  elapsed = host_us() - t0;
+  calls = timer_calls(&seen);
+  printf("  periodic, 20 ms: %d calls in %llu us\n", calls, (unsigned long long)elapsed);
+  CHECK(calls >= 5);
+  CHECK((uint64_t)calls <= ((elapsed / 20000U) + 1U)); /* never early */
+  CHECK(!HOST(timer_is_active)(timer));
+  host_sleep_ms(150U);
+  CHECK(timer_calls(&seen) == calls); /* exact on the hosts: no call after stop */
+  CHECK(HOST(timer_delete_heap)(timer));
+
+  /* Stop waits for a call in flight. */
+  timer_seen_reset(&seen, &storage);
+  test_lock();
+  seen.sleep_ms = 200U;
+  test_unlock();
+  timer = HOST(timer_create_static)(&storage, timer_fn, &seen, 10U, false);
+  CHECK(timer == &storage);
+  CHECK(HOST(timer_start)(timer));
+  CHECK(wait_for_calls(&seen, 1, 5000U)); /* in its call now, for 200 ms */
+  t0 = host_us();
+  CHECK(HOST(timer_stop)(timer));
+  elapsed = host_us() - t0;
+  printf("  stop waited %llu us for the call in flight\n", (unsigned long long)elapsed);
+  CHECK(timer_finished(&seen)); /* the call had returned when stop did */
+  CHECK(HOST(timer_delete_static)(timer));
+}
+
+static void test_R25_timer_changes(void)
+{
+  HOST(timer_t) storage;
+  HOST(timer_t) *timer;
+  timer_seen_t seen;
+  uint64_t t0;
+  uint64_t elapsed;
+  int calls;
+  int delete_true;
+  int stop_false;
+
+  printf("R25 timers: set_period, calls from the callback, delete\n");
+  /* set_period restarts a running timer from now: its first deadline is dropped. */
+  timer_seen_reset(&seen, &storage);
+  timer = HOST(timer_create_static)(&storage, timer_fn, &seen, 200U, false);
+  CHECK(timer == &storage);
+  CHECK(HOST(timer_start)(timer));
+  t0 = host_us();
+  CHECK(HOST(timer_set_period)(timer, 600U));
+  host_sleep_ms(350U);
+  CHECK(timer_calls(&seen) == 0);
+  CHECK(HOST(timer_is_active)(timer));
+  CHECK(wait_for_calls(&seen, 1, 5000U));
+  elapsed = host_us() - t0;
+  printf("  restarted with 600 ms: called after %llu us\n", (unsigned long long)elapsed);
+  CHECK(elapsed >= 580000U);
+  /* On a stopped timer: it stays stopped, and its next start uses the period. */
+  CHECK(HOST(timer_set_period)(timer, 50U));
+  CHECK(!HOST(timer_is_active)(timer));
+  host_sleep_ms(150U);
+  CHECK(timer_calls(&seen) == 1);
+  CHECK(HOST(timer_start)(timer));
+  CHECK(wait_for_calls(&seen, 2, 5000U));
+  CHECK(!HOST(timer_set_period)(timer, 0U));
+  CHECK(HOST(timer_delete_static)(timer));
+
+  /* From the callback itself: delete is false; stop stops it without waiting for itself. */
+  timer_seen_reset(&seen, &storage);
+  test_lock();
+  seen.try_delete = true;
+  seen.stop_at = 3;
+  test_unlock();
+  timer = HOST(timer_create_static)(&storage, timer_fn, &seen, 20U, true);
+  CHECK(timer == &storage);
+  CHECK(HOST(timer_start)(timer));
+  CHECK(wait_for_calls(&seen, 3, 5000U));
+  host_sleep_ms(150U);
+  test_lock();
+  calls = seen.calls;
+  delete_true = seen.delete_true;
+  stop_false = seen.stop_false;
+  test_unlock();
+  CHECK(calls == 3);
+  CHECK(delete_true == 0);
+  CHECK(stop_false == 0);
+  CHECK(!HOST(timer_is_active)(timer));
+  CHECK(HOST(timer_delete_static)(timer));
+
+  /* Delete while it runs: no call after delete returns. */
+  timer_seen_reset(&seen, NULL);
+  timer = HOST(timer_create_heap)(timer_fn, &seen, 10U, true);
+  CHECK(timer != NULL);
+  CHECK(HOST(timer_start)(timer));
+  CHECK(wait_for_calls(&seen, 2, 5000U));
+  CHECK(HOST(timer_delete_heap)(timer));
+  calls = timer_calls(&seen);
+  host_sleep_ms(100U);
+  CHECK(timer_calls(&seen) == calls);
+
+  /* Bad arguments. */
+  CHECK(HOST(timer_create_static)(NULL, timer_fn, &seen, 10U, true) == NULL);
+  CHECK(HOST(timer_create_static)(&storage, NULL, &seen, 10U, true) == NULL);
+  CHECK(HOST(timer_create_static)(&storage, timer_fn, &seen, 0U, true) == NULL);
+  CHECK(HOST(timer_create_heap)(NULL, &seen, 10U, true) == NULL);
+  CHECK(HOST(timer_create_heap)(timer_fn, &seen, 0U, true) == NULL);
+  CHECK(!HOST(timer_start)(NULL));
+  CHECK(!HOST(timer_stop)(NULL));
+  CHECK(!HOST(timer_set_period)(NULL, 10U));
+  CHECK(!HOST(timer_is_active)(NULL));
+  CHECK(!HOST(timer_delete_static)(NULL));
+  CHECK(!HOST(timer_delete_heap)(NULL));
+}
+
+/* ------------------------------------------------------------------------------------- */
+/*  R26: thread flags                                                                     */
+/* ------------------------------------------------------------------------------------- */
+
+/* The flag thread tells the main thread it has made its poll. */
+static test_wake_t s_flag_step;
+
+static void flags_thread_entry(void *arg)
+{
+  uint32_t got = 0U;
+  uint64_t t0;
+  uint64_t elapsed;
+
+  (void)arg;
+  /* ANY, forever: the main thread sets 0x2. */
+  TCHECK(HOST(thread_flags_wait)(0x3U, RTOSAL_FLAGS_ANY, RTOSAL_WAIT_FOREVER, &got) &&
+         (got == 0x2U));
+  /* No CLEAR: a second wait for the same bits is true at once. */
+  got = 0U;
+  TCHECK(HOST(thread_flags_wait)(0x3U, RTOSAL_FLAGS_ANY, RTOSAL_NO_WAIT, &got) &&
+         (got == 0x2U));
+  TCHECK(HOST(thread_flags_get)() == 0x2U);
+  TCHECK(HOST(thread_flags_clear)(0x2U));
+  TCHECK(HOST(thread_flags_get)() == 0U);
+  /* An ALL | CLEAR poll with half the bits set leaves them set. */
+  TCHECK(HOST(thread_flags_set)(HOST(thread_self)(), 0x10U));
+  got = 99U;
+  TCHECK(!HOST(thread_flags_wait)(0x30U, RTOSAL_FLAGS_ALL | RTOSAL_FLAGS_CLEAR, RTOSAL_NO_WAIT,
+                                  &got) && (got == 0U));
+  TCHECK(HOST(thread_flags_get)() == 0x10U);
+  test_wake_give(s_flag_step);
+  /* ALL | CLEAR, forever: the main thread sets the other half. */
+  TCHECK(HOST(thread_flags_wait)(0x30U, RTOSAL_FLAGS_ALL | RTOSAL_FLAGS_CLEAR,
+                                 RTOSAL_WAIT_FOREVER, &got) && (got == 0x30U));
+  TCHECK(HOST(thread_flags_get)() == 0U);
+  /* A timeout. */
+  t0 = host_us();
+  got = 99U;
+  TCHECK(!HOST(thread_flags_wait)(0x100U, RTOSAL_FLAGS_ANY, 200U, &got) && (got == 0U));
+  elapsed = host_us() - t0;
+  TCHECK((elapsed >= 180000U) && (elapsed < 1200000U));
+  /* Bad arguments, with bit 0 set: false all the same. */
+  TCHECK(HOST(thread_flags_set)(HOST(thread_self)(), 0x1U));
+  TCHECK(!HOST(thread_flags_wait)(0U, RTOSAL_FLAGS_ANY, RTOSAL_NO_WAIT, &got));
+  TCHECK(!HOST(thread_flags_wait)(0x1U, 4U, RTOSAL_NO_WAIT, &got));
+  TCHECK(!HOST(thread_flags_clear)(0U));
+  TCHECK(HOST(thread_flags_get)() == 0x1U);
+}
+
+static void test_R26_thread_flags(void)
+{
+  HOST(thread_t) *thread;
+  uint32_t got = 99U;
+
+  printf("R26 thread flags\n");
+  s_flag_step = test_wake_new();
+  CHECK(s_flag_step != NULL);
+  thread = HOST(thread_create_heap)(0U, flags_thread_entry, NULL, host_priority(), "flags");
+  CHECK(thread != NULL);
+  if ((thread != NULL) && (s_flag_step != NULL))
+  {
+    host_sleep_ms(50U); /* it waits by now, or the bits are there when it does */
+    CHECK(HOST(thread_flags_set)(thread, 0x2U));
+    CHECK(test_wake_wait(s_flag_step, 5000U)); /* it has made its poll */
+    CHECK(HOST(thread_flags_set)(thread, 0x20U));
+    CHECK(!HOST(thread_flags_set)(thread, 0U));
+    CHECK(HOST(thread_join)(thread));
+    collect_thread_checks();
+    CHECK(HOST(thread_delete_heap)(thread));
+  }
+  /* The main thread isn't one of OpenRTOSAL's. */
+  CHECK(!HOST(thread_flags_wait)(0x1U, RTOSAL_FLAGS_ANY, RTOSAL_NO_WAIT, &got) && (got == 0U));
+  CHECK(!HOST(thread_flags_clear)(0x1U));
+  CHECK(HOST(thread_flags_get)() == 0U);
+  CHECK(!HOST(thread_flags_set)(NULL, 0x1U));
+  CHECK(test_wake_free(s_flag_step));
+}
+
+/* ------------------------------------------------------------------------------------- */
+/*  R27: memory pools                                                                     */
+/* ------------------------------------------------------------------------------------- */
+
+#define POOL_BLOCK 24U
+#define POOL_COUNT 4U
+
+/* One word more than needed, for the misaligned buffer. */
+static HOST(pool_word_t) s_pool_buffer[HOST_POOL_WORDS(POOL_BLOCK, POOL_COUNT) + 1U];
+static HOST(pool_word_t) s_small_buffer[HOST_POOL_WORDS(1U, 3U)];
+static HOST(pool_t) *s_pool;
+static void *s_pool_block;
+
+static void pool_waiter(void)
+{
+  void *block = HOST(pool_alloc)(s_pool, RTOSAL_WAIT_FOREVER);
+
+  TCHECK(block != NULL);
+  test_lock();
+  s_pool_block = block;
+  test_unlock();
+}
+
+/* R27 on one pool of @p count blocks, all free: they are all handed out, aligned and apart,
+ * and all taken back; it leaves them free. */
+static void pool_checks(HOST(pool_t) *pool, uint32_t block_size, uint32_t count)
+{
+  void *blocks[8];
+  unsigned char foreign[16];
+  uint64_t t0;
+  uint64_t elapsed;
+  uint32_t i;
+  uint32_t j;
+  bool all = true;
+
+  CHECK(HOST(pool_available)(pool) == count);
+  for (i = 0U; i < count; i++)
+  {
+    blocks[i] = HOST(pool_alloc)(pool, (i == 0U) ? RTOSAL_WAIT_FOREVER : RTOSAL_NO_WAIT);
+    all = (blocks[i] != NULL) && (((uintptr_t)blocks[i] % HOST_POOL_ALIGN) == 0U) && all;
+    if (blocks[i] != NULL)
+    {
+      (void)memset(blocks[i], 0xA5, block_size); /* the whole block is the caller's */
+    }
+  }
+  CHECK(all);
+  for (i = 0U; i < count; i++)
+  {
+    for (j = i + 1U; j < count; j++)
+    {
+      uintptr_t a = (uintptr_t)blocks[i];
+      uintptr_t b = (uintptr_t)blocks[j];
+
+      all = (((a > b) ? (a - b) : (b - a)) >= block_size) && all; /* apart */
+    }
+  }
+  CHECK(all);
+  CHECK(HOST(pool_available)(pool) == 0U);
+  t0 = host_us();
+  CHECK(HOST(pool_alloc)(pool, RTOSAL_NO_WAIT) == NULL);
+  elapsed = host_us() - t0;
+  CHECK(elapsed < 100000U);
+  t0 = host_us();
+  CHECK(HOST(pool_alloc)(pool, 200U) == NULL);
+  elapsed = host_us() - t0;
+  CHECK(elapsed >= 180000U);
+  CHECK(elapsed < 1200000U);
+  CHECK(!HOST(pool_free)(pool, NULL));
+  CHECK(!HOST(pool_free)(pool, foreign));
+  CHECK(!HOST(pool_free)(pool, (unsigned char *)blocks[0] + 1)); /* not a block's start */
+  CHECK(HOST(pool_available)(pool) == 0U);
+  for (i = 0U; i < count; i++)
+  {
+    all = HOST(pool_free)(pool, blocks[i]) && all;
+  }
+  CHECK(all);
+  CHECK(HOST(pool_available)(pool) == count);
+}
+
+static void test_R27_pools(void)
+{
+  HOST(pool_t) storage;
+  HOST(pool_t) *pool;
+  test_thread_t waiter = {pool_waiter, 0};
+  void *blocks[POOL_COUNT];
+  const void *got;
+  uint32_t i;
+  bool all = true;
+
+  printf("R27 memory pools (blocks aligned to %lu)\n", (unsigned long)HOST_POOL_ALIGN);
+  CHECK((HOST_POOL_ALIGN >= 4U) && ((HOST_POOL_ALIGN & (HOST_POOL_ALIGN - 1U)) == 0U));
+  pool = HOST(pool_create_static)(&storage, s_pool_buffer,
+                                  HOST_POOL_WORDS(POOL_BLOCK, POOL_COUNT), POOL_BLOCK,
+                                  POOL_COUNT);
+  CHECK(pool == &storage);
+  pool_checks(pool, POOL_BLOCK, POOL_COUNT);
+
+  /* A waiting alloc, woken by a free; delete is false while it waits. */
+  for (i = 0U; i < POOL_COUNT; i++)
+  {
+    blocks[i] = HOST(pool_alloc)(pool, RTOSAL_NO_WAIT);
+    all = (blocks[i] != NULL) && all;
+  }
+  CHECK(all);
+  s_pool = pool;
+  s_pool_block = NULL;
+  CHECK(thread_start(&waiter));
+  for (i = 0U; (i < 5000U) && (pool_waiters(pool) == 0U); i++)
+  {
+    host_sleep_ms(1U);
+  }
+  CHECK(pool_waiters(pool) == 1U);
+  CHECK(!HOST(pool_delete_static)(pool));
+  CHECK(HOST(pool_free)(pool, blocks[2]));
+  thread_join(&waiter);
+  collect_thread_checks();
+  test_lock();
+  got = s_pool_block;
+  test_unlock();
+  CHECK(got == blocks[2]);
+  for (i = 0U; i < POOL_COUNT; i++)
+  {
+    all = HOST(pool_free)(pool, blocks[i]) && all;
+  }
+  CHECK(all);
+  CHECK(HOST(pool_available)(pool) == POOL_COUNT);
+  CHECK(HOST(pool_delete_static)(pool));
+  CHECK(HOST(pool_alloc)(&storage, RTOSAL_NO_WAIT) == NULL); /* ended: refused */
+  CHECK(HOST(pool_available)(&storage) == 0U);
+  CHECK(!HOST(pool_delete_static)(&storage));
+
+  /* Blocks smaller than a pointer: each still holds one while free. */
+  pool = HOST(pool_create_static)(&storage, s_small_buffer, HOST_POOL_WORDS(1U, 3U), 1U, 3U);
+  CHECK(pool == &storage);
+  pool_checks(pool, 1U, 3U);
+  CHECK(HOST(pool_delete_static)(pool));
+
+  /* From the heap; delete is allowed with blocks still out. */
+  pool = HOST(pool_create_heap)(100U, 5U);
+  CHECK(pool != NULL);
+  pool_checks(pool, 100U, 5U);
+  CHECK(HOST(pool_alloc)(pool, RTOSAL_NO_WAIT) != NULL);
+  CHECK(HOST(pool_delete_heap)(pool));
+
+  /* Creation refused. */
+  CHECK(HOST(pool_create_static)(&storage, s_pool_buffer,
+                                 HOST_POOL_WORDS(POOL_BLOCK, POOL_COUNT) - 1U, POOL_BLOCK,
+                                 POOL_COUNT) == NULL); /* too short */
+  CHECK(HOST(pool_create_static)(&storage,
+                                 (HOST(pool_word_t) *)(void *)((unsigned char *)s_pool_buffer + 1),
+                                 HOST_POOL_WORDS(POOL_BLOCK, POOL_COUNT), POOL_BLOCK,
+                                 POOL_COUNT) == NULL); /* misaligned */
+  CHECK(HOST(pool_create_static)(NULL, s_pool_buffer, HOST_POOL_WORDS(POOL_BLOCK, POOL_COUNT),
+                                 POOL_BLOCK, POOL_COUNT) == NULL);
+  CHECK(HOST(pool_create_static)(&storage, NULL, HOST_POOL_WORDS(POOL_BLOCK, POOL_COUNT),
+                                 POOL_BLOCK, POOL_COUNT) == NULL);
+  CHECK(HOST(pool_create_static)(&storage, s_pool_buffer,
+                                 HOST_POOL_WORDS(POOL_BLOCK, POOL_COUNT), 0U, POOL_COUNT) ==
+        NULL);
+  CHECK(HOST(pool_create_static)(&storage, s_pool_buffer,
+                                 HOST_POOL_WORDS(POOL_BLOCK, POOL_COUNT), POOL_BLOCK, 0U) ==
+        NULL);
+  CHECK(HOST(pool_create_heap)(0U, 4U) == NULL);
+  CHECK(HOST(pool_create_heap)(16U, 0U) == NULL);
+  CHECK(HOST(pool_create_heap)(0x10000U, 0x10000U) == NULL); /* above UINT32_MAX bytes */
+  CHECK(HOST(pool_create_heap)(0xFFFFFFFFU, 2U) == NULL);
+
+  CHECK(HOST(pool_alloc)(NULL, RTOSAL_NO_WAIT) == NULL);
+  CHECK(!HOST(pool_free)(NULL, blocks[0]));
+  CHECK(HOST(pool_available)(NULL) == 0U);
+  CHECK(!HOST(pool_delete_static)(NULL));
+  CHECK(!HOST(pool_delete_heap)(NULL));
+}
+
+/* ------------------------------------------------------------------------------------- */
+/*  R28: a wake adapter as a timer callback (the gates are checked above, when compiled)  */
+/* ------------------------------------------------------------------------------------- */
+
+static void test_R28_wake_as_timer_callback(void)
+{
+  const rtosal_timer_fn_t wake_fn = HOST(wake); /* the timer callback type, no cast */
+  test_wake_t wake = test_wake_new();
+
+  printf("R28 a wake adapter as a timer callback\n");
+  CHECK(wake != NULL);
+  if (wake != NULL)
+  {
+    HOST(timer_t) *timer = HOST(timer_create_heap)(wake_fn, wake, 30U, false);
+
+    CHECK(timer != NULL);
+    CHECK(HOST(timer_start)(timer));
+    CHECK(test_wake_wait(wake, 5000U));
+    CHECK(HOST(timer_delete_heap)(timer));
+    CHECK(test_wake_free(wake));
+  }
+}
+
 int main(void)
 {
   HOST(recursive_mutex_t) recursive_storage;
@@ -1579,6 +2436,14 @@ int main(void)
                          HOST(recursive_mutex_create_static)(&recursive_storage),
                          "a recursive mutex");
   CHECK(HOST(recursive_mutex_delete_static)(&recursive_storage));
+  test_R21_time();
+  test_R22_event_flags();
+  test_R23_event_flags_threads();
+  test_R24_timers();
+  test_R25_timer_changes();
+  test_R26_thread_flags();
+  test_R27_pools();
+  test_R28_wake_as_timer_callback();
   CHECK(test_wake_free(s_gate));
   collect_thread_checks();
   printf("%d checks, %d failures\n", s_checks, s_failures);

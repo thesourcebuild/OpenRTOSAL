@@ -1,7 +1,8 @@
 /*
  * FreeRTOS configuration for OpenRTOSAL's multi-core test on the Pico W (Pico 2 W too): SMP on
- * both cores with core affinity, both allocation switches, and every call the adapter's
- * threads use (suspend, delete, priority, the current task, the scheduler state).
+ * both cores with core affinity, both allocation switches, every call the adapter's threads
+ * use (suspend, delete, priority, the current task, the scheduler state), a second task
+ * notification for thread flags, and a tick count that starts 10 s before its 32-bit wrap.
  *
  * SPDX-License-Identifier: MIT
  */
@@ -20,6 +21,8 @@
 #define configIDLE_SHOULD_YIELD                 1
 #define configUSE_TIME_SLICING                  1
 #define configMAX_TASK_NAME_LEN                 16
+/* The 32-bit tick count wraps 10 s after the scheduler starts (main.c's S03). */
+#define configINITIAL_TICK_COUNT                ( ( TickType_t ) ( 0xFFFFFFFFUL - 10000UL ) )
 
 /* Synchronization */
 #define configUSE_MUTEXES                       1
@@ -29,6 +32,7 @@
 #define configUSE_QUEUE_SETS                    0
 #define configUSE_APPLICATION_TASK_TAG          0
 #define configUSE_NEWLIB_REENTRANT              0
+#define configTASK_NOTIFICATION_ARRAY_ENTRIES   2 /* the wake, and thread flags */
 
 /* System */
 #define configSTACK_DEPTH_TYPE                  uint32_t

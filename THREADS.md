@@ -2,7 +2,9 @@
 
 A thread runs a function of yours, its entry, beside the other tasks. OpenRTOSAL creates it
 in your memory or in memory the helper allocates, lets you wait until it has ended, and then
-deletes it. Priorities are each RTOS's own numbers. Back to the [README](README.md).
+deletes it. Priorities are each RTOS's own numbers. Each thread OpenRTOSAL creates also has
+thread flags, bits that other threads and interrupts send it
+([EVENT_FLAGS.md](EVENT_FLAGS.md#thread-flags)). Back to the [README](README.md).
 
 ## The life of a thread
 
@@ -46,7 +48,9 @@ if ((t != NULL) && rtosal_threadx_thread_join(t))       /* waits until worker() 
 ```
 
 The same with memory the helper allocates, on POSIX threads (`stack_bytes` 0 takes the
-system's default stack; priority 0 is the only one under Linux's default policy):
+system's default stack; priority 0 is the only one under Linux's default policy, while
+macOS's default policy has another range, so there take one from
+`sched_get_priority_min()`):
 
 ```c
 rtosal_pthread_thread_t *t = rtosal_pthread_thread_create_heap(0U, worker, &ctx, 0, NULL);
@@ -148,10 +152,11 @@ A function that doesn't exist isn't declared: calling it is an error with GCC 14
 and C++; elsewhere (older GCC or Clang, MSVC compiling C) a warning ("implicit
 declaration") and then a link error.
 
-**No thread function may be called from an interrupt** (or from a ThreadX timer's expiry
-function). On FreeRTOS, `vTaskResume()` from an interrupt corrupts the kernel's lists, and
-`thread_self()` takes a critical section; on ThreadX, `tx_thread_identify()` in an interrupt
-gives the interrupted thread.
+**No thread function may be called from an interrupt** (or from a timer callback,
+[TIMERS.md](TIMERS.md)). On FreeRTOS, `vTaskResume()` from an interrupt corrupts the kernel's
+lists, and `thread_self()` takes a critical section; on ThreadX, `tx_thread_identify()` in an
+interrupt gives the interrupted thread. The one exception is `thread_flags_set_from_isr`
+([EVENT_FLAGS.md](EVENT_FLAGS.md#thread-flags)).
 
 ## Records, stacks and memory
 
@@ -163,6 +168,15 @@ gives the interrupted thread.
 | Zephyr | `rtosal_zephyr_thread_t *` | `rtosal_zephyr_thread_t`; a stack from `K_THREAD_STACK_DEFINE()` | the record with `k_aligned_alloc()`, the stack with `k_thread_stack_alloc()` |
 | POSIX threads | `rtosal_pthread_thread_t *` | `rtosal_pthread_thread_t`; page-aligned memory | the record with `malloc()`; the system allocates the stack |
 | Win32 | `rtosal_win32_thread_t *` | none: Windows always allocates the stack | the record with `malloc()`; Windows allocates the stack |
+
+**The record holds the thread's flags on ThreadX, Zephyr, POSIX threads and Win32**
+([EVENT_FLAGS.md](EVENT_FLAGS.md#thread-flags)): ThreadX's has a `TX_EVENT_FLAGS_GROUP` (one
+more ThreadX object per thread, and that much more from the byte pool for a heap thread),
+Zephyr's a `k_event` (when `RTOSAL_ZEPHYR_HAS_THREAD_FLAGS` is 1), and the hosts' the flags with
+a lock and a condition variable. So the record's size depends on the headers and the build:
+static storage (`rtosal_<rtos>_thread_t`) must be compiled with the same headers as the
+adapter. On FreeRTOS and CMSIS-RTOS2 thread flags use the RTOS's own per-thread state (a
+task notification, the layer's thread flags), and the record holds nothing for them.
 
 `stack_bytes` and its limits:
 
@@ -213,6 +227,8 @@ Each RTOS keeps its own numbers. A priority out of range gives NULL from a creat
 - **ThreadX:** in a thread, or in `tx_application_define()`. A thread made there starts when
   the scheduler starts.
 - **Zephyr:** in a thread (Zephyr's kernel already runs when `main()` starts).
+  `rtosal_zephyr_thread_create_static` may also run in start-up code (the `PRE_KERNEL_1` and
+  `PRE_KERNEL_2` init levels); a thread created there starts when the kernel does.
 - **POSIX threads and Win32:** in any thread.
 - **Never in an interrupt.**
 
@@ -270,7 +286,8 @@ that is resumed when it isn't suspended:
 ## Settings
 
 A function the configuration can't support isn't declared. The macros below are 1 where
-their functions exist.
+their functions exist. Thread flags have macros of their own
+([EVENT_FLAGS.md](EVENT_FLAGS.md#thread-flags-per-rtos)).
 
 - **FreeRTOS:**
   - `RTOSAL_FREERTOS_HAS_THREAD` (join, suspend, resume) needs `INCLUDE_vTaskSuspend 1`,
@@ -283,7 +300,8 @@ their functions exist.
     needs both `configSUPPORT_STATIC_ALLOCATION 1` and `configSUPPORT_DYNAMIC_ALLOCATION 1`.
   - `RTOSAL_FREERTOS_HAS_THREAD_PRIORITY` (`rtosal_freertos_thread_set_priority`) also needs
     `INCLUDE_vTaskPrioritySet 1`.
-  - All are 0 with the MPU wrappers (`portUSING_MPU_WRAPPERS 1`): under wrappers v2 a task
+  - All are 0 with the MPU wrappers (`portUSING_MPU_WRAPPERS 1`, when
+    `RTOSAL_FREERTOS_MPU_WRAPPERS` is 1): under wrappers v2 a task
     handle isn't the address of its control block, and under v1 OpenRTOSAL's threads would
     be unprivileged, where the critical section guarding its list of threads faults (with
     `configALLOW_UNPRIVILEGED_CRITICAL_SECTIONS 0`, FreeRTOS's advice). All are 0 on a
@@ -366,8 +384,9 @@ their functions exist.
       overrides "the storage may be used again" above.
     - The list of threads is guarded by `osKernelLock()`, which there is `k_sched_lock()`:
       one CPU only.
-- **ThreadX:** the thread is created without starting (`TX_DONT_START`) and then resumed, so
-  its record is complete before it runs. Its start function finds the record with
+- **ThreadX:** the thread is created without starting (`TX_DONT_START`), its end semaphore
+  and its flags group are created, and then it is resumed, so its record is complete before it
+  runs. Its start function finds the record with
   `tx_thread_identify()`. `thread_self` is NULL in a thread made with `tx_thread_create()`
   and in `tx_application_define()`.
 - **Zephyr:** the handle is the record, which starts with the `k_thread`. OpenRTOSAL's

@@ -1,6 +1,6 @@
 # OpenRTOSAL's Zephyr adapter on native_sim: west build -b native_sim/native/64 <this folder>
-# (README.md, Tests); the variants add -- -DEXTRA_CONF_FILE=heap_off.conf, no_mem_pool.conf
-# or no_custom_data.conf.
+# (README.md, Tests); the variants add -- -DEXTRA_CONF_FILE=heap_off.conf, no_mem_pool.conf,
+# no_custom_data.conf, no_events.conf or timeout32.conf.
 cmake_minimum_required(VERSION 3.20.0)
 find_package(Zephyr REQUIRED HINTS $ENV{ZEPHYR_BASE})
 project(rtosal_zephyr_test C)

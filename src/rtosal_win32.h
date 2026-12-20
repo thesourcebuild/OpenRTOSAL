@@ -1,140 +1,11 @@
 /**
  * @file rtosal_win32.h
- * @brief OpenRTOSAL with Win32 threads (Windows Vista or later): OpenRTOSAL's own mutex (with
- *        a timed lock, and recursive) as the lock, an auto-reset event as the wake, its wait,
- *        semaphores, queues, threads, and helpers that create them.
+ * @brief OpenRTOSAL with Win32 threads (Windows Vista or later): the lock, the wake (an
+ *        auto-reset event) and its wait, mutexes, semaphores, queues, threads, time, event
+ *        flags, thread flags, timers and memory pools, OpenRTOSAL's own on SRW locks.
  *
- * Build: CMake links rtosal_win32; elsewhere add rtosal_win32.c and src/ to the build.
- *
- * Usage, the lock and the wake:
- *
- *   static rtosal_win32_mutex_t s_lock;
- *   HANDLE wake;
- *
- *   owlink_set_lock(&wifi, rtosal_win32_lock, rtosal_win32_mutex_create_static(&s_lock));
- *   wake = rtosal_win32_wake_create_heap();            // an auto-reset event
- *   if (wake != NULL)                                  // a NULL wake would make wait spin
- *   {
- *     <library>_set_wake(rtosal_win32_wake, wake);
- *   }
- *   for (;;)                                           // in the thread that waits
- *   {
- *     if (rtosal_win32_wait(wake, owlink_poll(&wifi)))
- *     {
- *       owlink_wake(&wifi);
- *     }
- *   }
- *
- * Creating: _static means memory you give; _heap means the helper allocates it (with
- * malloc(), or, for the wake event, Windows itself). _create_static(&storage) or
- * _create_heap() give the object, or NULL on failure. The wake is an event, always a kernel
- * object, so it has only _wake_create_heap() (CreateEventW()) and _wake_delete_heap()
- * (CloseHandle()); threads, whose stack Windows always allocates, have only the _heap pair.
- * End each object with its own pair: _delete_static for _create_static, _delete_heap for
- * _create_heap. Create an object once; end it only when no thread holds or waits on it and
- * after the library has let go of it. The mutex, the semaphore and the queue must come from
- * these helpers, and the thread records from the thread helpers; the wake may be any
- * auto-reset event.
- *
- * The mutex (MUTEXES.md) is OpenRTOSAL's own: an SRW lock and a condition variable, an owner
- * and a depth. Only a mutex made by rtosal_win32_mutex_create_static() / _heap() (or the
- * recursive helpers) works: since 0.3.0 the lock no longer takes a raw SRWLOCK, and
- * rtosal_win32_mutex_t m = SRWLOCK_INIT; still compiles but isn't a working lock. Each call
- * first checks the object's first 4 bytes (read with memcpy()) for the mutex's own value and
- * returns false otherwise, so a raw SRWLOCK, or a mutex ended by _delete_static(), is refused
- * in practice: not by guarantee (those bytes could hold any value), and only while the
- * memory still exists (using a mutex after _delete_heap() is a use-after-free). The semaphore
- * and the queue have values of their own, so neither passes as a mutex. Changed in 0.3.0: a
- * second lock by the owner of a plain mutex returns false at once (it used to deadlock), and
- * an unlock by a thread that doesn't hold it returns false (it used to be undefined). A
- * recursive mutex counts its owner's locks, up to UINT32_MAX, each needing its own unlock.
- * The owner is kept by thread id, and Windows reuses the id of a thread that has exited: a
- * mutex left locked by a thread that exited may look owned by a newer thread with its id. No
- * priority inheritance. Delete returns false while the mutex is held or a thread waits on it.
- *
- *   static rtosal_win32_mutex_t s_m;
- *   rtosal_win32_mutex_t *m = rtosal_win32_mutex_create_static(&s_m);
- *
- *   if (rtosal_win32_mutex_lock(m, 100U))                     // up to 100 ms
- *   {
- *     ...
- *     (void)rtosal_win32_mutex_unlock(m);
- *   }
- *
- * Calls that wait take ms: RTOSAL_NO_WAIT (0) doesn't wait, RTOSAL_WAIT_FOREVER waits until
- * done, anything else up to that many milliseconds, against GetTickCount64() (whose ticks
- * are about 15.6 ms, so a wait can end up to a tick early or late). Side by side with
- * rtosal_win32_wait(): there 0 still sleeps a millisecond, and there is no forever
- * (0xFFFFFFFF is about 49.7 days); here rtosal_win32_queue_receive(q, &m, <library>_poll())
- * returns at once when the poll returns 0. A wait that ends in an error other than its
- * timeout returns false. Every function here is declared on every Win32 build (no
- * configuration gates); none may be called from an interrupt (on a host: an APC or a
- * signal handler).
- *
- * Semaphores (SEMAPHORES.md), binary (max 1) and counting:
- *
- *   rtosal_win32_semaphore_t *s = rtosal_win32_semaphore_create_heap(1U, 0U);
- *   (void)rtosal_win32_semaphore_give(s);                      // false at max
- *   if (rtosal_win32_semaphore_take(s, 100U)) { ... }          // up to 100 ms
- *
- * max 0, initial above max, or NULL storage give NULL. They are OpenRTOSAL's own (a Win32
- * semaphore can't report its count). A host has no _give_from_isr.
- *
- * Queues (QUEUES.md): length items of item_size bytes, copied in and out, first in first out:
- *
- *   static rtosal_win32_queue_t s_queue;
- *   static unsigned char s_items[8U * sizeof(msg_t)];
- *   rtosal_win32_queue_t *q = rtosal_win32_queue_create_static(&s_queue, s_items,
- *                                                             sizeof(msg_t), 8U);
- *   (void)rtosal_win32_queue_send(q, &msg, RTOSAL_NO_WAIT);             // a producer
- *   if (rtosal_win32_queue_receive(q, &msg, RTOSAL_WAIT_FOREVER))       // the consumer
- *   { ... }
- *
- * item_size or length 0, NULL storage or buffer, or item_size * length (for _heap, plus the
- * control block) above UINT32_MAX give NULL, with nothing allocated. A NULL item gives
- * false. Peek copies the oldest item without taking it and never waits. Reset only while no
- * thread is blocked sending: such a sender would then send into the emptied queue. Delete
- * returns false while a thread waits on the queue. A host has no _send_from_isr.
- *
- * The queue wake (rtosal_wake_fn_t) sends arg->item to arg->queue without waiting; it does
- * nothing for a NULL arg, queue or item, and drops the item when the queue is full (queue
- * wakes pile up, up to length). Keep the rtosal_win32_queue_wake_t and its item alive while
- * a library holds the hook, and treat any item received as a reason to poll:
- *
- *   static rtosal_win32_queue_wake_t s_qwake;        // .queue = q, .item = &s_poll_msg
- *
- *   <library>_set_wake(rtosal_win32_queue_wake, &s_qwake);
- *   for (;;)                                         // in the thread that polls
- *   {
- *     if (rtosal_win32_queue_receive(q, &msg, <library>_poll()))
- *     {
- *       ...                                          // handle msg unless it is the poll's
- *     }
- *   }
- *
- * Threads (THREADS.md):
- *
- *   static void worker(void *arg) { ... }            // returning ends the thread
- *
- *   rtosal_win32_thread_t *t = rtosal_win32_thread_create_heap(0U, worker, &ctx,
- *                                                              THREAD_PRIORITY_NORMAL, NULL);
- *   if (rtosal_win32_thread_join(t))                // waits until worker() has returned
- *   {
- *     (void)rtosal_win32_thread_delete_heap(t);
- *   }
- *
- * Join waits until the thread has ended; joining again returns true again, several threads
- * may join one at once, and joining yourself returns false. Delete releases a thread once it
- * has ended: a thread can't be stopped safely here, so delete returns false (and releases
- * nothing) while it runs, and from inside the thread itself; delete only after every join
- * has returned. The priority is one of the documented THREAD_PRIORITY_ values, from
- * THREAD_PRIORITY_IDLE to THREAD_PRIORITY_TIME_CRITICAL; any other value gives NULL or false.
- * stack_bytes 0 gives the default stack. The name is ignored. self() is NULL in a thread
- * OpenRTOSAL didn't create. Suspend returns once the thread has really stopped
- * (SuspendThread(), then GetThreadContext()); suspends nest (each needs its own resume), and
- * a thread suspended while it holds a lock, even the C runtime's heap lock, deadlocks
- * whoever needs that lock next. Resuming a thread that isn't suspended returns true and does
- * nothing.
+ * Build: link rtosal_win32 (CMake), or add rtosal_win32.c and src/ to the build.
+ * Details: docs/win32.md; shared rules: the topic docs (README.md lists them).
  *
  * SPDX-License-Identifier: MIT
  */
@@ -142,8 +13,35 @@
 #ifndef RTOSAL_WIN32_H
 #define RTOSAL_WIN32_H
 
+#include <stddef.h>
 #include <windows.h>
 #include "rtosal.h"
+
+/** Gates (docs/win32.md): every feature is declared on Win32. A host has no interrupts, so no
+ *  _from_isr function is declared and the _FROM_ISR gates are 0. */
+#define RTOSAL_WIN32_HAS_TIME_MS 1
+#define RTOSAL_WIN32_HAS_TIME_MS64 1
+#define RTOSAL_WIN32_HAS_TIME_MS_FROM_ISR 0
+#define RTOSAL_WIN32_HAS_EVENT_FLAGS 1
+#define RTOSAL_WIN32_HAS_EVENT_FLAGS_STATIC 1
+#define RTOSAL_WIN32_HAS_EVENT_FLAGS_HEAP 1
+#define RTOSAL_WIN32_HAS_EVENT_FLAGS_FROM_ISR 0
+#define RTOSAL_WIN32_HAS_TIMER 1
+#define RTOSAL_WIN32_HAS_TIMER_STATIC 1
+#define RTOSAL_WIN32_HAS_TIMER_HEAP 1
+#define RTOSAL_WIN32_HAS_THREAD_FLAGS 1
+#define RTOSAL_WIN32_HAS_THREAD_FLAGS_SELF 1
+#define RTOSAL_WIN32_HAS_THREAD_FLAGS_FROM_ISR 0
+#define RTOSAL_WIN32_HAS_POOL 1
+#define RTOSAL_WIN32_HAS_POOL_STATIC 1
+#define RTOSAL_WIN32_HAS_POOL_HEAP 1
+#define RTOSAL_WIN32_HAS_POOL_FROM_ISR 0
+
+/** The usable event-flag bits: all 32. */
+#define RTOSAL_WIN32_EVENT_FLAGS_BITS 0xFFFFFFFFU
+
+/** The usable thread-flag bits: all 32. */
+#define RTOSAL_WIN32_THREAD_FLAGS_BITS 0xFFFFFFFFU
 
 #ifdef __cplusplus
 extern "C" {
@@ -197,22 +95,99 @@ typedef struct
   const void *item;
 } rtosal_win32_queue_wake_t;
 
-/** A thread's record (the handle). */
+/** A thread's record (the handle), with the thread's flags. */
 typedef struct
 {
   HANDLE thread;
   rtosal_thread_fn_t entry;
   void *arg;
   volatile LONG cancel;     /* set when creation fails: the thread returns at once */
+  SRWLOCK flags_lock;       /* guards the two fields below */
+  CONDITION_VARIABLE flags_cond; /* woken when flags are set while the thread waits */
+  uint32_t flags;           /* the thread flags */
+  uint32_t flag_waiters;    /* 1 while the thread waits for its flags */
 } rtosal_win32_thread_t;
+
+/** Storage for event flags: OpenRTOSAL's own; only its helpers set them up. */
+typedef struct
+{
+  uint32_t magic;
+  SRWLOCK lock;
+  CONDITION_VARIABLE cond;  /* woken, all, when bits are set */
+  uint32_t bits;
+  uint32_t waiters;
+} rtosal_win32_event_flags_t;
+
+/** Storage for a timer: OpenRTOSAL's own, with a thread of its own that calls fn; only its
+ *  helpers set it up. */
+typedef struct
+{
+  uint32_t magic;
+  SRWLOCK lock;             /* guards the fields below */
+  CONDITION_VARIABLE cond;  /* woken, all, on each change of state and after each call */
+  HANDLE thread;            /* the timer's thread */
+  rtosal_timer_fn_t fn;
+  void *arg;
+  uint32_t period;          /* ms */
+  bool periodic;
+  uint32_t state;           /* stopped, running, or deleted */
+  bool in_callback;         /* fn is running */
+  uint32_t generation;      /* one more on each start, stop and set_period */
+  uint64_t next_deadline;   /* the next call, on rtosal_win32_time_ms64()'s clock */
+  uint32_t waiters;         /* threads in stop, waiting for a call to end */
+} rtosal_win32_timer_t;
+
+/** A word of a pool's buffer: its alignment is every block's. */
+typedef union
+{
+  uint64_t u64;
+  void *ptr;
+} rtosal_win32_pool_word_t;
+
+/** Only for RTOSAL_WIN32_POOL_ALIGN: a word after a char. */
+typedef struct
+{
+  char c;
+  rtosal_win32_pool_word_t w;
+} rtosal_win32_pool_align_t;
+
+/** Every block's alignment: that of rtosal_win32_pool_word_t (8 on Windows). */
+#define RTOSAL_WIN32_POOL_ALIGN ((uint32_t)offsetof(rtosal_win32_pool_align_t, w))
+
+/** A block's place in a pool: @p block_size rounded up to RTOSAL_WIN32_POOL_ALIGN, at least a
+ *  pointer (a free block holds the next). */
+#define RTOSAL_WIN32_POOL_STRIDE(block_size)                                                 \
+  (((((uint64_t)(block_size) < (uint64_t)sizeof(void *)) ? (uint64_t)sizeof(void *)          \
+                                                          : (uint64_t)(block_size)) +        \
+    RTOSAL_WIN32_POOL_ALIGN - 1U) / RTOSAL_WIN32_POOL_ALIGN * RTOSAL_WIN32_POOL_ALIGN)
+
+/** The length, in rtosal_win32_pool_word_t, of a static pool's buffer for @p count blocks of
+ *  @p block_size bytes. */
+#define RTOSAL_WIN32_POOL_WORDS(block_size, count)                                           \
+  ((uint32_t)(((RTOSAL_WIN32_POOL_STRIDE(block_size) * (uint64_t)(count)) +                  \
+               sizeof(rtosal_win32_pool_word_t) - 1U) / sizeof(rtosal_win32_pool_word_t)))
+
+/** Storage for a memory pool: OpenRTOSAL's own free list; only its helpers set it up. */
+typedef struct
+{
+  uint32_t magic;
+  SRWLOCK lock;
+  CONDITION_VARIABLE cond;  /* woken when a block is freed */
+  void *free_list;          /* the first free block; each free block holds the next */
+  unsigned char *buffer;    /* count blocks, block_size bytes apart */
+  uint32_t block_size;      /* the stride: RTOSAL_WIN32_POOL_STRIDE() */
+  uint32_t count;
+  uint32_t free_count;
+  uint32_t waiters;
+} rtosal_win32_pool_t;
+
+/* Every function below may be called from any thread, never from an APC or a signal handler;
+ * the timer functions not from a timer callback either (docs/win32.md). */
 
 /* ---- The lock, the wake and the wait ------------------------------------------------- */
 
-/** The lock (rtosal_lock_fn_t): @p mutex is an rtosal_win32_mutex_t * made by a helper.
- *  take: rtosal_win32_mutex_lock(mutex, RTOSAL_WAIT_FOREVER); else
- *  rtosal_win32_mutex_unlock(mutex). False for NULL, an object that isn't a live mutex, a
- *  plain mutex its owner locks again, an unlock by a thread that doesn't hold it, or an
- *  error. */
+/** The lock (rtosal_lock_fn_t) on a mutex made by a helper: take locks it waiting forever,
+ *  else unlocks it; false for NULL, a non-mutex, a relock of a plain mutex, a non-owner. */
 bool rtosal_win32_lock(void *mutex, bool take);
 
 /** The wake (rtosal_wake_fn_t): @p event is the auto-reset event HANDLE the waiting thread
@@ -229,11 +204,10 @@ HANDLE rtosal_win32_wake_create_heap(void);
 /** Close the event (CloseHandle()): true when closed; false for NULL. */
 bool rtosal_win32_wake_delete_heap(HANDLE event);
 
-/* ---- Mutexes ------------------------------------------------------------------------- */
+/* ---- Mutexes (MUTEXES.md) ------------------------------------------------------------ */
 
-/** Lock @p mutex, waiting up to @p ms (RTOSAL_NO_WAIT: try once; RTOSAL_WAIT_FOREVER: until
- *  held): true if locked; false if not in time, NULL, not a live mutex, a plain mutex its
- *  owner locks again, a recursive one at UINT32_MAX, or an error. */
+/** Lock @p mutex, waiting up to @p ms: true if locked; false if not in time, NULL, not a live
+ *  mutex, a plain mutex its owner locks again, a recursive one at UINT32_MAX, or an error. */
 bool rtosal_win32_mutex_lock(rtosal_win32_mutex_t *mutex, uint32_t ms);
 
 /** Unlock @p mutex: true when done; false if the caller doesn't hold it, NULL, or not a live
@@ -275,7 +249,7 @@ rtosal_win32_recursive_mutex_t *rtosal_win32_recursive_mutex_create_heap(void);
 /** End a recursive mutex made by _create_heap() and free it, only once it ended. */
 bool rtosal_win32_recursive_mutex_delete_heap(rtosal_win32_recursive_mutex_t *mutex);
 
-/* ---- Semaphores ---------------------------------------------------------------------- */
+/* ---- Semaphores (SEMAPHORES.md) ------------------------------------------------------ */
 
 /** A semaphore in @p storage counting from @p initial up to @p max; NULL for NULL storage,
  *  max 0 or initial above max. */
@@ -302,10 +276,10 @@ bool rtosal_win32_semaphore_take(rtosal_win32_semaphore_t *semaphore, uint32_t m
 /** The current count; 0 for NULL or not a live semaphore. */
 uint32_t rtosal_win32_semaphore_count(rtosal_win32_semaphore_t *semaphore);
 
-/* ---- Queues -------------------------------------------------------------------------- */
+/* ---- Queues (QUEUES.md) -------------------------------------------------------------- */
 
 /** A queue with its control block in @p storage and its items in @p buffer (item_size *
- *  length bytes); NULL by the rules above. */
+ *  length bytes); NULL for NULL, a size 0, or item_size * length above UINT32_MAX. */
 rtosal_win32_queue_t *rtosal_win32_queue_create_static(rtosal_win32_queue_t *storage,
                                                        void *buffer, uint32_t item_size,
                                                        uint32_t length);
@@ -313,7 +287,7 @@ rtosal_win32_queue_t *rtosal_win32_queue_create_static(rtosal_win32_queue_t *sto
 /** End a queue made by _create_static(): true when it ended; false while a thread waits. */
 bool rtosal_win32_queue_delete_static(rtosal_win32_queue_t *queue);
 
-/** A queue from one malloc() (control block and items); NULL by the rules above. */
+/** A queue from one malloc() (control block and items); NULL as _create_static(). */
 rtosal_win32_queue_t *rtosal_win32_queue_create_heap(uint32_t item_size, uint32_t length);
 
 /** End a queue made by _create_heap() and free it, only once it ended. */
@@ -340,11 +314,10 @@ bool rtosal_win32_queue_reset(rtosal_win32_queue_t *queue);
  *  item without waiting (dropped when full). */
 void rtosal_win32_queue_wake(void *arg);
 
-/* ---- Threads ------------------------------------------------------------------------- */
+/* ---- Threads (THREADS.md) ------------------------------------------------------------ */
 
-/** A thread with its record from malloc() and its stack from Windows (@p stack_bytes, 0: the
- *  default size), running entry(arg) at once at @p priority; @p name is ignored. NULL for a
- *  NULL entry, a priority that isn't a documented THREAD_PRIORITY_ value, or on failure. */
+/** A thread (record from malloc(), stack from Windows, @p stack_bytes 0: the default) running
+ *  entry(arg) at once; NULL for a NULL entry, a priority not a THREAD_PRIORITY_ value. */
 rtosal_win32_thread_t *rtosal_win32_thread_create_heap(uint32_t stack_bytes,
                                                        rtosal_thread_fn_t entry, void *arg,
                                                        int priority, const char *name);
@@ -371,6 +344,130 @@ bool rtosal_win32_thread_suspend(rtosal_win32_thread_t *thread);
 /** Undo one suspend: true when done (also when it wasn't suspended); false for NULL or an
  *  error. */
 bool rtosal_win32_thread_resume(rtosal_win32_thread_t *thread);
+
+/* ---- Time (TIME.md) ------------------------------------------------------------------ */
+
+/** Milliseconds on QueryPerformanceCounter() (an arbitrary origin), wrapping modulo 2^32:
+ *  compare with (uint32_t)(now - start) >= period. */
+uint32_t rtosal_win32_time_ms(void);
+
+/** Milliseconds on QueryPerformanceCounter(), the same count as rtosal_win32_time_ms()
+ *  without the wrap. */
+uint64_t rtosal_win32_time_ms64(void);
+
+/* ---- Event flags (EVENT_FLAGS.md) ---------------------------------------------------- */
+
+/** Event flags in @p storage, all bits clear; NULL for NULL. */
+rtosal_win32_event_flags_t *rtosal_win32_event_flags_create_static(
+    rtosal_win32_event_flags_t *storage);
+
+/** End event flags made by _create_static(): true when they ended; false while a thread
+ *  waits on them. */
+bool rtosal_win32_event_flags_delete_static(rtosal_win32_event_flags_t *flags);
+
+/** Event flags from malloc(); NULL on failure. */
+rtosal_win32_event_flags_t *rtosal_win32_event_flags_create_heap(void);
+
+/** End event flags made by _create_heap() and free them, only once they ended. */
+bool rtosal_win32_event_flags_delete_heap(rtosal_win32_event_flags_t *flags);
+
+/** OR @p bits in, waking the waiters whose condition now holds: true when done; false for
+ *  NULL, bits 0, or not live event flags. */
+bool rtosal_win32_event_flags_set(rtosal_win32_event_flags_t *flags, uint32_t bits);
+
+/** Clear @p bits: true when done; false for NULL, bits 0, or not live event flags. */
+bool rtosal_win32_event_flags_clear(rtosal_win32_event_flags_t *flags, uint32_t bits);
+
+/** The bits set now; 0 for NULL or not live event flags. */
+uint32_t rtosal_win32_event_flags_get(rtosal_win32_event_flags_t *flags);
+
+/** Wait up to @p ms until any or all (@p mode) of @p bits are set: true if so, *got = the set
+ *  bits of @p bits (0 on false); RTOSAL_FLAGS_CLEAR clears them. False for bad bits or mode. */
+bool rtosal_win32_event_flags_wait(rtosal_win32_event_flags_t *flags, uint32_t bits,
+                                   uint32_t mode, uint32_t ms, uint32_t *got);
+
+/* ---- Thread flags (EVENT_FLAGS.md), in OpenRTOSAL's threads -------------------------- */
+
+/** OR @p bits into @p thread's flags, waking it if its wait now holds: true when done; false
+ *  for NULL or bits 0. */
+bool rtosal_win32_thread_flags_set(rtosal_win32_thread_t *thread, uint32_t bits);
+
+/** The calling thread waits for its flags, as rtosal_win32_event_flags_wait(); false also in a
+ *  thread OpenRTOSAL didn't create. */
+bool rtosal_win32_thread_flags_wait(uint32_t bits, uint32_t mode, uint32_t ms, uint32_t *got);
+
+/** Clear the calling thread's @p bits: true when done; false for bits 0 or in a thread
+ *  OpenRTOSAL didn't create. */
+bool rtosal_win32_thread_flags_clear(uint32_t bits);
+
+/** The calling thread's flags; 0 in a thread OpenRTOSAL didn't create. */
+uint32_t rtosal_win32_thread_flags_get(void);
+
+/* ---- Timers (TIMERS.md): fn runs in the timer's own thread --------------------------- */
+
+/** A stopped timer in @p storage calling fn(arg) every @p period_ms ms (@p periodic) or once,
+ *  with its own thread; NULL for NULL storage or fn, period_ms 0, or on failure. */
+rtosal_win32_timer_t *rtosal_win32_timer_create_static(rtosal_win32_timer_t *storage,
+                                                       rtosal_timer_fn_t fn, void *arg,
+                                                       uint32_t period_ms, bool periodic);
+
+/** End a timer made by _create_static(), waiting for a call in flight and its thread: true
+ *  when done; false for NULL, from its own callback, or while a stop waits. */
+bool rtosal_win32_timer_delete_static(rtosal_win32_timer_t *timer);
+
+/** A timer from malloc(), as _create_static(). */
+rtosal_win32_timer_t *rtosal_win32_timer_create_heap(rtosal_timer_fn_t fn, void *arg,
+                                                     uint32_t period_ms, bool periodic);
+
+/** End a timer made by _create_heap() and free it, only once it ended. */
+bool rtosal_win32_timer_delete_heap(rtosal_win32_timer_t *timer);
+
+/** Start the timer, or restart a running one: the next call period ms from now. True when
+ *  done; false for NULL or not a live timer. */
+bool rtosal_win32_timer_start(rtosal_win32_timer_t *timer);
+
+/** Stop the timer, then wait for a call in flight (not from its own callback): no call
+ *  follows. True when done, also when stopped; false for NULL or not a live timer. */
+bool rtosal_win32_timer_stop(rtosal_win32_timer_t *timer);
+
+/** Set the period: a running timer restarts from now with it, a stopped one keeps it for its
+ *  next start. True when done; false for NULL, period_ms 0, or not a live timer. */
+bool rtosal_win32_timer_set_period(rtosal_win32_timer_t *timer, uint32_t period_ms);
+
+/** Whether the timer runs (a one-shot stops just before its call); false for NULL or not a
+ *  live timer. */
+bool rtosal_win32_timer_is_active(rtosal_win32_timer_t *timer);
+
+/* ---- Memory pools (POOLS.md) --------------------------------------------------------- */
+
+/** A pool of @p count blocks of @p block_size bytes in @p buffer (@p buffer_words words, at
+ *  least RTOSAL_WIN32_POOL_WORDS()); NULL for NULL, 0, a short or misaligned buffer. */
+rtosal_win32_pool_t *rtosal_win32_pool_create_static(rtosal_win32_pool_t *storage,
+                                                     rtosal_win32_pool_word_t *buffer,
+                                                     uint32_t buffer_words, uint32_t block_size,
+                                                     uint32_t count);
+
+/** End a pool made by _create_static() (its blocks become invalid): true when it ended;
+ *  false while a thread waits in alloc. */
+bool rtosal_win32_pool_delete_static(rtosal_win32_pool_t *pool);
+
+/** A pool from one malloc() (control block and blocks); NULL for 0 or above UINT32_MAX
+ *  bytes. */
+rtosal_win32_pool_t *rtosal_win32_pool_create_heap(uint32_t block_size, uint32_t count);
+
+/** End a pool made by _create_heap() and free it, only once it ended. */
+bool rtosal_win32_pool_delete_heap(rtosal_win32_pool_t *pool);
+
+/** A free block, aligned to RTOSAL_WIN32_POOL_ALIGN, waiting up to @p ms for one; NULL if none
+ *  in time, NULL, or not a live pool. */
+void *rtosal_win32_pool_alloc(rtosal_win32_pool_t *pool, uint32_t ms);
+
+/** Return @p block to the pool: true when done; false for NULL or a pointer that isn't a
+ *  block of this pool (a double free is undefined). */
+bool rtosal_win32_pool_free(rtosal_win32_pool_t *pool, void *block);
+
+/** How many blocks are free now; 0 for NULL or not a live pool. */
+uint32_t rtosal_win32_pool_available(rtosal_win32_pool_t *pool);
 
 #ifdef __cplusplus
 }

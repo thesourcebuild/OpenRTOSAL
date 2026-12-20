@@ -6,13 +6,16 @@ only in the `_create_heap` helpers, if you use them.
 
 Each adapter has a library's **lock** and **wake** hooks and the **wait** of the task that is
 woken; mutexes with a timeout, and recursive mutexes; semaphores, binary and counting;
-queues; threads; and helpers that create all of these.
+queues; threads; monotonic time; event flags and thread flags; software timers; fixed-block
+memory pools; and helpers that create the objects, on every RTOS that can support them.
 
 A library that may be used from several tasks takes a lock hook; a library that sees events
 (a Wi-Fi driver, a socket) can take a wake hook to signal the task that waits for it. With
 OpenRTOSAL the library declares its hooks with one shape and stays RTOS-free; the
 application picks the RTOS by handing it the adapters.
 [OpenWiFiLink](https://github.com/thesourcebuild/OpenWiFiLink) uses it this way.
+
+Each version's changes, and how to upgrade: [CHANGELOG.md](CHANGELOG.md).
 
 ## The three functions
 
@@ -24,7 +27,7 @@ Every adapter gives you the same three functions, named after its RTOS
 | `rtosal_<rtos>_lock(mutex, true)` | locks the mutex, waiting as long as needed | `true` once locked |
 | `rtosal_<rtos>_lock(mutex, false)` | unlocks it | `true` once unlocked |
 | `rtosal_<rtos>_wake(object)` | wakes the task that sleeps in `rtosal_<rtos>_wait()` | nothing; it never waits |
-| `rtosal_<rtos>_wait(object, ms)` | sleeps until woken, or until `ms` have passed | `true` if woken, `false` if the time ran out |
+| `rtosal_<rtos>_wait(object, ms)`; on FreeRTOS and CMSIS-RTOS2 `rtosal_<rtos>_wait(ms)` | sleeps until woken, or until `ms` have passed | `true` if woken, `false` if the time ran out |
 
 - **The lock is one function for both directions** (the second argument says lock or
   unlock), because a library takes it as one hook. It returns `false` for a NULL handle, an
@@ -34,10 +37,14 @@ Every adapter gives you the same three functions, named after its RTOS
 - **The wake** is what you hand to a library that sees events, such as a Wi-Fi driver, so it
   can wake your task. Which context may call it (a task, an interrupt) is in the
   [Adapters](#adapters) table.
-- **The wait** is for your own task. On FreeRTOS and CMSIS-RTOS2 it takes no object: it
-  waits on the calling task's own notification or flag. Milliseconds are rounded up to
-  ticks, at least one, so `wait(0)` still sleeps a tick instead of spinning. It has no
-  "forever": `0xFFFFFFFF` is its longest wait, about 49.7 days.
+- **The wait** is for your own task. On FreeRTOS and CMSIS-RTOS2 it takes no object,
+  `rtosal_freertos_wait(ms)` and `rtosal_cmsis_wait(ms)`: it waits on the calling task's own
+  notification or thread flag. On the RTOSes, milliseconds are rounded up to ticks, at least
+  one, so `wait(0)` still sleeps a tick instead of spinning; POSIX threads and Win32 have no
+  ticks and wait in milliseconds, where `wait(0)` sleeps 1 ms. It has no "forever":
+  `0xFFFFFFFF` ms is its longest wait, about 49.7 days, as far as the RTOS's longest timeout
+  allows (with a 16-bit FreeRTOS tick, a tick faster than 1 kHz, or Zephyr's 32-bit timeouts
+  it ends sooner: `docs/<rtos>.md`).
 
 **Why this fits any library:** a library declares its lock and wake hooks with these two
 types (`rtosal.h` names them):
@@ -75,8 +82,9 @@ for (;;)
 ```
 
 If the helper returns NULL, `owlink_set_lock()`'s trial lock fails: it keeps no lock and
-returns false, so check what it returns where a missing lock matters. Each header has a
-usage block like this one.
+returns false, so check what it returns where a missing lock matters. Each adapter's page,
+`docs/<rtos>.md`, shows this setup on its RTOS ([docs/freertos.md](docs/freertos.md) for
+this one; the list is under [Adapters](#adapters)).
 
 ## Creating the objects
 
@@ -96,10 +104,13 @@ from the helpers, and the rules for ending objects.
 ## Calls that wait
 
 The calls that wait with a time limit (the timed mutex lock, the semaphore take, the queue
-send and receive) take that limit in milliseconds: `RTOSAL_NO_WAIT` (0) tries once and
-returns at once, `RTOSAL_WAIT_FOREVER` waits until done, and any other value is rounded up
-to ticks. `rtosal_<rtos>_wait()` keeps its own rules, above. The details per RTOS are in
-[QUEUES.md](QUEUES.md#timeouts).
+send and receive, the event-flag and thread-flag waits, the pool alloc) take that limit in
+milliseconds: `RTOSAL_NO_WAIT` (0) tries once and returns at once, `RTOSAL_WAIT_FOREVER`
+(`0xFFFFFFFF`) waits until done, and any other value is rounded up to ticks on the RTOSes
+(the hosts wait in milliseconds), at least one, and kept below the RTOS's "forever". Where
+an RTOS can end a forever wait early, the adapter waits again where it can tell.
+`rtosal_<rtos>_wait()` keeps its own rules, above. The details per RTOS are in
+[QUEUES.md](QUEUES.md#timeouts) and each `docs/<rtos>.md`.
 
 ## Mutexes
 
@@ -147,6 +158,106 @@ functions give the calling thread's handle, change the priority (each RTOS's own
 and suspend and resume a thread. **[THREADS.md](THREADS.md)** has the life of a thread, the
 functions, priorities and stacks on each RTOS, and where threads may be created.
 
+## Time
+
+`rtosal_<rtos>_time_ms()` gives milliseconds from an arbitrary origin as a `uint32_t` that
+wraps modulo 2^32, so a poll loop times things with unsigned subtraction:
+
+```c
+uint32_t start = rtosal_freertos_time_ms();
+
+/* ... later, in the poll loop: */
+if ((uint32_t)(rtosal_freertos_time_ms() - start) >= 500U)    /* 500 ms have passed */
+{
+  /* ... */
+}
+```
+
+Where the RTOS has a count that wide, `rtosal_<rtos>_time_ms64()` counts in 64 bits, and the
+RTOS adapters have `rtosal_<rtos>_time_ms_from_isr()` for interrupts. It is not a calendar
+time. **[TIME.md](TIME.md)** has the wrap rule, the resolution, and the tick rates that are
+exact on each RTOS.
+
+## Event flags
+
+An event-flag group holds bits that tasks set and clear. A task waits, with a timeout, until
+any (`RTOSAL_FLAGS_ANY`) or all (`RTOSAL_FLAGS_ALL`) of some bits are set, and with
+`RTOSAL_FLAGS_CLEAR` clears the bits it waited for as it takes them. How many bits are usable
+depends on the RTOS (`RTOSAL_<RTOS>_EVENT_FLAGS_BITS`): 24 on FreeRTOS with 32-bit ticks and
+on CMSIS-FreeRTOS, 31 on CMSIS-RTX and Zephyr's CMSIS layer, 32 on ThreadX, Zephyr and the
+hosts.
+
+```c
+#define EV_RX 0x1U
+#define EV_TX 0x2U
+
+static rtosal_freertos_event_flags_t s_events;
+EventGroupHandle_t ev = rtosal_freertos_event_flags_create_static(&s_events);
+uint32_t got;
+
+(void)rtosal_freertos_event_flags_set(ev, EV_RX);                   /* in one task */
+if (rtosal_freertos_event_flags_wait(ev, EV_RX | EV_TX, RTOSAL_FLAGS_ANY | RTOSAL_FLAGS_CLEAR,
+                                     100U, &got))                    /* in another */
+{
+  /* got: which of EV_RX and EV_TX were set; both are clear again */
+}
+```
+
+**[EVENT_FLAGS.md](EVENT_FLAGS.md)** has the functions, the set from an interrupt, and what
+each RTOS does when several tasks wait on the same bits.
+
+## Thread flags
+
+Thread flags are the same kind of bits, sent to one thread that OpenRTOSAL created:
+`rtosal_<rtos>_thread_flags_set(t, bits)` (and `_set_from_isr` on the RTOSes), while the
+thread itself waits for them, clears them and reads them with `thread_flags_wait`,
+`thread_flags_clear` and `thread_flags_get`, with the event flags' modes. On FreeRTOS they use
+a task notification of their own (`RTOSAL_FREERTOS_FLAGS_INDEX`), on CMSIS-RTOS2 the thread's
+flags beside the wake's. **[EVENT_FLAGS.md](EVENT_FLAGS.md)** has them too.
+
+## Timers
+
+A software timer calls a function of yours, of the type `rtosal_timer_fn_t` in `rtosal.h`,
+once or every period. It is created stopped; `start` starts or restarts it, `stop` stops it,
+`set_period` changes its period, and `is_active` says whether it runs. A wake adapter has the
+callback's shape, so a timer can wake the task that waits:
+
+```c
+static rtosal_freertos_timer_t s_tick;
+rtosal_freertos_timer_t *t;
+
+/* in the task that waits: a wake every 100 ms */
+t = rtosal_freertos_timer_create_static(&s_tick, rtosal_freertos_wake,
+                                        rtosal_freertos_wake_self(), 100U, true);
+(void)rtosal_freertos_timer_start(t);
+```
+
+The callback runs in a timer task on some RTOSes and in an interrupt on others (Zephyr), so it
+must never wait. **[TIMERS.md](TIMERS.md)** has where it runs on each RTOS and what it may
+call, what can still run after `stop`, and the rules for delete (on FreeRTOS a timer delete
+may return `false`: call it again later).
+
+## Memory pools
+
+A memory pool hands out blocks of one size from a buffer, without the C heap and without
+fragmentation: `rtosal_<rtos>_pool_alloc(p, ms)` with a timeout (and `_alloc_from_isr` on the
+RTOSes), `pool_free` and `pool_available`. Every block is aligned to
+`RTOSAL_<RTOS>_POOL_ALIGN`, the alignment of a union of `uint64_t` and `void *`, and
+`RTOSAL_<RTOS>_POOL_WORDS(block_size, count)` gives a static buffer's size:
+
+```c
+static rtosal_freertos_pool_t s_pool;
+static rtosal_freertos_pool_word_t s_blocks[RTOSAL_FREERTOS_POOL_WORDS(sizeof(msg_t), 8U)];
+
+rtosal_freertos_pool_t *p = rtosal_freertos_pool_create_static(
+    &s_pool, s_blocks, (uint32_t)(sizeof(s_blocks) / sizeof(s_blocks[0])),
+    (uint32_t)sizeof(msg_t), 8U);
+msg_t *m = (msg_t *)rtosal_freertos_pool_alloc(p, RTOSAL_NO_WAIT);   /* NULL when none free */
+```
+
+A free checks that the pointer is one of the pool's blocks. **[POOLS.md](POOLS.md)** has the
+functions, the buffer sizes and each RTOS's pools.
+
 ## Adapters
 
 The hooks and the wait:
@@ -172,9 +283,37 @@ one). A recursive mutex has the same handle type as a mutex.
 | POSIX threads | `rtosal_pthread_mutex_t *` | `rtosal_pthread_semaphore_t *` | `rtosal_pthread_queue_t *` | `rtosal_pthread_thread_t *` |
 | Win32 | `rtosal_win32_mutex_t *` | `rtosal_win32_semaphore_t *` | `rtosal_win32_queue_t *` | `rtosal_win32_thread_t *` |
 
-A helper the RTOS's configuration can't support isn't declared: calling it is an error with
+| RTOS | Event flags | Timer | Memory pool |
+|---|---|---|---|
+| FreeRTOS | `EventGroupHandle_t` | `rtosal_freertos_timer_t *` | `rtosal_freertos_pool_t *` |
+| CMSIS-RTOS2 | `osEventFlagsId_t` | `rtosal_cmsis_timer_t *` | `rtosal_cmsis_pool_t *` |
+| ThreadX | `rtosal_threadx_event_flags_t *` | `rtosal_threadx_timer_t *` | `rtosal_threadx_pool_t *` |
+| Zephyr | `rtosal_zephyr_event_flags_t *` | `rtosal_zephyr_timer_t *` | `rtosal_zephyr_pool_t *` |
+| POSIX threads | `rtosal_pthread_event_flags_t *` | `rtosal_pthread_timer_t *` | `rtosal_pthread_pool_t *` |
+| Win32 | `rtosal_win32_event_flags_t *` | `rtosal_win32_timer_t *` | `rtosal_win32_pool_t *` |
+
+Each adapter's page has its setup, the settings each function needs, where each function may
+be called, and its limits. The requirements:
+
+| RTOS | Page | Requires |
+|---|---|---|
+| FreeRTOS | [docs/freertos.md](docs/freertos.md) | V10.4.0 or later; V10.4.4 or later for timers. A build without FreeRTOS's `event_groups.c` defines `configUSE_EVENT_GROUPS 0`. |
+| CMSIS-RTOS2 | [docs/cmsis.md](docs/cmsis.md) | On Zephyr's CMSIS layer: Zephyr 4.2 or later for thread flags, 4.5.1 or later for timers with `CONFIG_SMP`, and Zephyr's system heap (`CONFIG_HEAP_MEM_POOL_SIZE` above 0) for memory pools. CMSIS-FreeRTOS without `configUSE_OS2_TIMER` or without event flags: `RTOSAL_CMSIS_NO_TIMERS` or `RTOSAL_CMSIS_NO_EVENT_FLAGS` ([Building](#building)). |
+| ThreadX | [docs/threadx.md](docs/threadx.md) | Time and timers need ThreadX's timer (no `TX_NO_TIMER`). |
+| Zephyr | [docs/zephyr.md](docs/zephyr.md) | Zephyr 4.3 or later, with `CONFIG_EVENTS`, for event flags and thread flags; 4.5.1 or later for timers with `CONFIG_SMP`. |
+| POSIX threads | [docs/posix.md](docs/posix.md) | A host build where CMake finds POSIX threads; `_POSIX_C_SOURCE 200809L` in a strict C99 build ([Building](#building)). |
+| Win32 | [docs/win32.md](docs/win32.md) | Windows Vista or later (`_WIN32_WINNT` `0x0600` or above, where a build defines it). |
+
+**A function the configuration can't support isn't declared,** so calling it is an error with
 GCC 14+, Clang 16+ and C++; elsewhere (older GCC or Clang, MSVC compiling C) a warning
-("implicit declaration") and then a link error. Each topic file lists the settings.
+("implicit declaration") and then a link error. Gate macros, `RTOSAL_<RTOS>_HAS_<FEATURE>`,
+each defined as 0 or 1, say which functions an adapter declares; each `docs/<rtos>.md` lists
+them with the settings they need. The CMSIS-RTOS2 adapter sees only `cmsis_os2.h`, not the
+layer's configuration: it leaves out only what build-wide definitions
+(`RTOSAL_CMSIS_NO_THREADS`, `RTOSAL_CMSIS_NO_TIMERS`, `RTOSAL_CMSIS_NO_EVENT_FLAGS`, the
+control-block sizes) and, on Zephyr's layer, the Zephyr version and system heap rule out. Its
+lock, wake and wait and its mutex, semaphore and queue functions are always declared, and give
+NULL or `false` at run time where the layer's configuration can't support them.
 
 ## Building
 
@@ -190,7 +329,8 @@ GCC 14+, Clang 16+ and C++; elsewhere (older GCC or Clang, MSVC compiling C) a w
   to `EXTRA_COMPONENT_DIRS` and `REQUIRES OpenRTOSAL` in the component that uses it.
   ESP-IDF names a component after its folder, so the folder must be named exactly
   `OpenRTOSAL` (GitHub's "Download ZIP" unpacks to `OpenRTOSAL-main`: rename it). Two
-  libraries that use it share the one component.
+  libraries that use it share the one component. The component requires `esp_timer` itself
+  (`PRIV_REQUIRES esp_timer`), for the time functions.
 - **Zephyr:** `target_sources(app PRIVATE <OpenRTOSAL>/src/rtosal_zephyr.c)` and
   `target_include_directories(app PRIVATE <OpenRTOSAL>/src)`.
 - **Zephyr with the CMSIS-RTOS2 adapter** (`rtosal_cmsis.c` on Zephyr's CMSIS layer): also
@@ -200,23 +340,45 @@ GCC 14+, Clang 16+ and C++; elsewhere (older GCC or Clang, MSVC compiling C) a w
 - **By hand:** add `src/rtosal_<name>.c` and `src/` to the build.
 - **POSIX threads in a strict C99 build:** a file that includes `rtosal_pthread.h` defines
   `_POSIX_C_SOURCE 200809L` before any include.
+- **C++:** `rtosal.h` and every adapter's header wrap their declarations in `extern "C"`, so
+  C++ code includes them and calls the adapters directly.
 
 These settings are definitions for the whole build, not for one file: they must reach the
 adapter's `.c`, and some decide which functions the header declares, so every file must see
 the same value.
 
 - `RTOSAL_FREERTOS_NOTIFY_INDEX`: the task notification the FreeRTOS wake uses (0 unless
-  defined; below `configTASK_NOTIFICATION_ARRAY_ENTRIES`). Under ESP-IDF:
+  defined; below `configTASK_NOTIFICATION_ARRAY_ENTRIES`, else an `#error`). Under ESP-IDF:
   `idf_build_set_property(COMPILE_DEFINITIONS "RTOSAL_FREERTOS_NOTIFY_INDEX=1" APPEND)`.
+- `RTOSAL_FREERTOS_FLAGS_INDEX`: the task notification FreeRTOS thread flags use
+  (`RTOSAL_FREERTOS_NOTIFY_INDEX + 1` unless defined). Defined, it must be below
+  `configTASK_NOTIFICATION_ARRAY_ENTRIES` and differ from `RTOSAL_FREERTOS_NOTIFY_INDEX`, else
+  an `#error`; the default outside the array leaves thread flags out
+  ([docs/freertos.md](docs/freertos.md#build-wide-definitions)).
 - `RTOSAL_CMSIS_WAKE_FLAG`: the thread flag the CMSIS-RTOS2 wake uses (`0x1` unless defined).
+  It must be a single bit below bit 31, else an `#error`, and that bit isn't available as a
+  CMSIS thread flag (`RTOSAL_CMSIS_THREAD_FLAGS_BITS` leaves it out).
 - `RTOSAL_CMSIS_RTX`: on CMSIS-RTX. The adapter then uses RTX's own control-block types from
   `rtx_os.h` and skips its owner check before an unlock (RTX refuses that unlock itself).
 - `RTOSAL_CMSIS_THREAD_CB_SIZE` and `RTOSAL_CMSIS_SEMAPHORE_CB_SIZE`: the control-block sizes
   of a static CMSIS thread, on layers other than RTX and Zephyr's. Define both or neither
   (one alone is an `#error`); they decide the layout of `rtosal_cmsis_thread_storage_t`.
   Without them `rtosal_cmsis_thread_create_static` isn't declared.
-- `RTOSAL_CMSIS_NO_THREADS`: no CMSIS thread functions at all. Needed on CMSIS-FreeRTOS
-  built with `configUSE_OS2_THREAD_SUSPEND_RESUME 0` ([THREADS.md](THREADS.md)).
+- `RTOSAL_CMSIS_TIMER_CB_SIZE` and `RTOSAL_CMSIS_POOL_CB_SIZE`: the control-block sizes, in
+  bytes, of a static CMSIS timer and memory pool, on layers other than RTX and Zephyr's. They
+  decide the layout of `rtosal_cmsis_timer_storage_t` and `rtosal_cmsis_pool_storage_t`;
+  without them `rtosal_cmsis_timer_create_static` and `rtosal_cmsis_pool_create_static`
+  aren't declared. The sizes for each layer are in
+  [CREATING_OBJECTS.md](CREATING_OBJECTS.md).
+- `RTOSAL_CMSIS_NO_THREADS`: no CMSIS thread or thread-flag functions at all. Needed on
+  CMSIS-FreeRTOS built with `configUSE_OS2_THREAD_SUSPEND_RESUME 0` ([THREADS.md](THREADS.md)).
+- `RTOSAL_CMSIS_NO_TIMERS`: no CMSIS timer functions. Needed on a layer without timers, such
+  as CMSIS-FreeRTOS built without `configUSE_OS2_TIMER`.
+- `RTOSAL_CMSIS_NO_EVENT_FLAGS`: no CMSIS event-flag functions. Needed on a layer without
+  event flags, such as CMSIS-FreeRTOS built without FreeRTOS's `event_groups.c`.
+- `RTOSAL_CMSIS_EVENT_FLAGS_BITS`: the usable CMSIS event-flag bits, `0x7FFFFFFF` on RTX and
+  Zephyr's layer and `0x00FFFFFF` elsewhere (CMSIS-FreeRTOS's 24 bits) unless defined; define
+  it for a layer with other limits.
 
 ## Tests
 
@@ -235,9 +397,25 @@ elsewhere) under real threads, on objects the helpers made:
   and join from inside the thread, NULL handles; suspend and resume on Win32.
 - **R17-R20:** the timed lock (a raw `pthread_mutex_t` or `SRWLOCK` is refused), the
   recursive mutex, semaphores, and R01 again on a recursive mutex.
+- **R21, time:** `time_ms` and `time_ms64` agree, never go back and follow a 200 ms sleep;
+  the wrap rule across 2^32; OpenRTOSAL's internal tick arithmetic on synthetic inputs
+  (`tests/time_math_cases.h`).
+- **R22-R23, event flags:** set, get, clear; any, all and clear waits and what they report; a
+  failed all-and-clear poll clears nothing; timeouts; waiters woken by other threads; delete
+  `false` while they wait.
+- **R24-R25, timers:** a one-shot runs once (and stays stopped after a longer `set_period`), a
+  periodic one repeats and is never early, no call after `stop` (which waits for a call in
+  flight), `set_period` on running and stopped timers, delete `false` from the callback, no
+  call after delete.
+- **R26, thread flags:** waits woken by the main thread, a second wait for bits already set,
+  an all-and-clear poll with half the bits that leaves them set, a timeout, `false` and 0 in a
+  thread OpenRTOSAL didn't create.
+- **R27, memory pools:** every block handed out once, aligned and apart, then NULL; foreign
+  and misaligned pointers refused; an alloc woken by a free; delete `false` while it waits.
+- **R28:** a wake adapter as a timer callback, and the gate macros (checked when compiled).
 
 A C++ file compiles the host header's helpers, hooks, queue wake and thread entry with no
-casts.
+casts, a wake as a timer callback, and the event-flag, timer and pool handles.
 
 ```sh
 cmake --preset desktop
@@ -259,13 +437,18 @@ The RTOS adapters run on hosted ports of their RTOS, outside the default ctest b
 needs the RTOS's sources. Each run ends with a line `... <n> checks, 0 failures` when it
 passes.
 
-- **Zephyr** on `native_sim`, in a Zephyr workspace (`west`). Four builds: `prj.conf` has a
-  heap, heap threads and `rtosal_zephyr_thread_self`; `heap_off.conf` and
+- **Zephyr** on `native_sim`, in a Zephyr workspace (`west`). Six builds: `prj.conf` has a
+  heap, heap threads, `rtosal_zephyr_thread_self` and `CONFIG_EVENTS`; `heap_off.conf` and
   `no_mem_pool.conf` build without a heap, where every `_create_heap` helper (the heap
   thread's too) isn't declared; `no_custom_data.conf` builds without
-  `CONFIG_THREAD_CUSTOM_DATA`, where `rtosal_zephyr_thread_self` isn't declared. The run's
-  `BUILD` line shows which of them the build has, and it ends with
-  `OPENRTOSAL ZEPHYR: <n> checks, 0 failures`.
+  `CONFIG_THREAD_CUSTOM_DATA`, where `rtosal_zephyr_thread_self` (and the thread-flag calls
+  on the calling thread) isn't declared; `no_events.conf` builds without `CONFIG_EVENTS`,
+  where the event-flag and thread-flag functions aren't declared; `timeout32.conf` builds
+  with 32-bit timeouts (`CONFIG_TIMEOUT_64BIT=n`) at 10 kHz. R20-R26 run time, event flags,
+  thread flags, timers, memory pools, the `_from_isr` functions in a `k_timer`'s expiry (an
+  interrupt), and long waits: with `timeout32.conf`, a wait far above `INT32_MAX / 2` ticks
+  still waits, and a timer period above it is refused. The run's `BUILD` line shows which
+  functions the build has, and it ends with `OPENRTOSAL ZEPHYR: <n> checks, 0 failures`.
 
   ```sh
   west build -b native_sim/native/64 <OpenRTOSAL>/tests/zephyr -d build/rtosal
@@ -274,23 +457,40 @@ passes.
   ./build/rtosal_heap_off/zephyr/zephyr.exe -stop_at=60
   ```
 
-  `no_mem_pool.conf` and `no_custom_data.conf` build and run the same way.
+  `no_mem_pool.conf`, `no_custom_data.conf`, `no_events.conf` and `timeout32.conf` build and
+  run the same way.
 
 - **CMSIS-RTOS2 on Zephyr's CMSIS layer** (`tests/zephyr_cmsis`, also with `west` on
   `native_sim`): the build links every CMSIS adapter function against Zephyr's layer, with
-  the full warning set as errors. The run checks one thing: a queue whose size a layer's
-  32-bit arithmetic would wrap gives NULL before any CMSIS call. It must print
+  the full warning set as errors. The run checks that a queue whose size a layer's 32-bit
+  arithmetic would wrap gives NULL before any CMSIS call, then runs on the layer: time, event
+  flags, timers, thread flags (in a thread OpenRTOSAL creates, set from the system workqueue
+  and from a `k_timer` interrupt), and static and heap memory pools. It must print
   `OPENRTOSAL ZEPHYR CMSIS: <n> checks, 0 failures`.
 
   ```sh
   west build -b native_sim/native/64 <OpenRTOSAL>/tests/zephyr_cmsis -d build/rtosal_cmsis
-  ./build/rtosal_cmsis/zephyr/zephyr.exe -stop_at=5
+  ./build/rtosal_cmsis/zephyr/zephyr.exe -stop_at=20
   ```
 
+  Three more builds, each in its own folder: `-- -DRTOSAL_CMSIS_NO_THREADS=ON` (no thread
+  functions, for every file); `-- -DEXTRA_CONF_FILE=timeout32.conf` (32-bit timeouts at
+  10 kHz: the long-wait cap, and `rtosal_cmsis_wait()` rounding up to whole milliseconds);
+  and `-- -DCONFIG_HEAP_MEM_POOL_SIZE=0` (no system heap: the pool functions aren't
+  declared).
+
 - **FreeRTOS** on its POSIX port (Linux or WSL), with the kernel from
-  [FreeRTOS-Kernel](https://github.com/FreeRTOS/FreeRTOS-Kernel), V11 or later (F01-F07).
-  A second build, in its own folder, adds `INCLUDE_xSemaphoreGetMutexHolder 1`: then an
-  unlock of a mutex another task holds returns `false`, and the test checks that too.
+  [FreeRTOS-Kernel](https://github.com/FreeRTOS/FreeRTOS-Kernel), V11 or later (F01-F12).
+  F08-F12 run time (with the internal tick arithmetic on synthetic 16-, 32- and 64-bit
+  ticks), event flags (with the set from an interrupt, deferred to the timer task), timers
+  (with a delete from a task above the timer task: `false` until the timer task has run, also
+  with a full timer queue), thread flags and memory pools; the test's `FreeRTOSConfig.h` turns
+  on timers, `INCLUDE_xTimerPendFunctionCall` and a notification array of 2. A second build,
+  in its own folder, adds `INCLUDE_xSemaphoreGetMutexHolder 1`: then an unlock of a mutex
+  another task holds returns `false`, and the test checks that too. The test builds its own
+  copy of the port's `wait_for_event.c` (`tests/freertos_posix/wait_for_event.c`), fixed to
+  unlock the event's mutex when a thread is cancelled: with the port's own, a `vTaskDelete()`
+  of another task could hang now and then (a port bug; the kernel itself is untouched).
 
   ```sh
   cmake -S tests/freertos_posix -B build/freertos_posix -DFREERTOS_KERNEL_PATH=<FreeRTOS-Kernel>
@@ -303,7 +503,10 @@ passes.
 
 - **FreeRTOS on two cores** (`tests/freertos_pico_smp`), on a Pico W (a Pico 2 W works too:
   add `-DPICO_BOARD=pico2_w`). It checks that a thread delete never waits: while the other
-  core still runs the thread, delete returns `false`, and the test calls it again. Build it
+  core still runs the thread, delete returns `false`, and the test calls it again. It also
+  runs a real 32-bit tick wrap (the tick count starts 10 s before it): `time_ms` and
+  `time_ms64` against the hardware timer, `time_ms_from_isr` from a hardware alarm interrupt,
+  and a one-shot timer across the wrap; and thread flags across both cores. Build it
   with the [Pico SDK](https://github.com/raspberrypi/pico-sdk) and Raspberry Pi's
   [FreeRTOS-Kernel](https://github.com/raspberrypi/FreeRTOS-Kernel), which has the RP2040
   and RP2350 ports (the Raspberry Pi Pico VS Code extension opens the folder too):
@@ -319,6 +522,8 @@ passes.
   ```text
   S01 1000 threads: 1000 joined, 1000 deleted, <c> ran on core 1; delete returned false <f> time(s), at most <m> in a row
   S02 a thread spinning on core 1: delete returned false <f> time(s), then true; stopped
+  S03 tick wrap: <d> ms across it (hardware <h> ms), time_ms64 <m>, one-shot ok
+  S04 thread flags across cores: ok
   <n> checks, 0 failures
   PASS
   ```
@@ -326,12 +531,15 @@ passes.
   It passes with `0 failures` and `PASS`. The `false` counts show the retry at work and
   depend on timing (S02's is normally at least 1). The test's `FreeRTOSConfig.h` sets
   `INCLUDE_xTimerPendFunctionCall 1`, which the Pico SDK's FreeRTOS port needs for its
-  sync interop.
+  sync interop and OpenRTOSAL's timers need too, `configINITIAL_TICK_COUNT` 10 s before the
+  wrap, and a notification array of 2.
 
 - **FreeRTOS with the MPU wrappers** (compiled only): `rtosal_freertos.c` with
   `arm-none-eabi-gcc` against the `ARM_CM4_MPU` port, once with MPU wrappers v1 and once
-  with v2. With the wrappers OpenRTOSAL's FreeRTOS threads aren't built, so it must
-  compile, and `nm` must list no `rtosal_freertos_thread_*` function:
+  with v2. With the wrappers OpenRTOSAL's FreeRTOS threads, thread flags, timers, pools and
+  event-flag set from an interrupt aren't built, so it must compile, and `nm` must list no
+  `rtosal_freertos_thread_*`, `rtosal_freertos_timer_*` or `rtosal_freertos_pool_*` function
+  and no `rtosal_freertos_event_flags_set_from_isr`:
 
   ```sh
   arm-none-eabi-gcc -mcpu=cortex-m4 -mthumb -std=c99 -Wall -Wextra -Wundef -Werror -Isrc -I<config> -isystem <FreeRTOS-Kernel>/include -isystem <FreeRTOS-Kernel>/portable/GCC/ARM_CM4_MPU -c src/rtosal_freertos.c -o rtosal_freertos.o
@@ -347,10 +555,12 @@ passes.
 
 - **ThreadX** on its Linux port (64-bit, Linux or WSL), with the sources from
   [eclipse-threadx/threadx](https://github.com/eclipse-threadx/threadx). Two programs:
-  `rtosal_threadx_linux` (X01-X07) and `rtosal_threadx_linux_nocheck` (X08: the adapter
-  built with `TX_DISABLE_ERROR_CHECKING`, where only its own checks refuse a thread join,
-  delete or priority change in `tx_application_define()`). Each exits 0 only with no
-  failure.
+  `rtosal_threadx_linux` (X01-X07, X09-X13) and `rtosal_threadx_linux_nocheck` (X08: the
+  adapter built with `TX_DISABLE_ERROR_CHECKING`, where only its own checks refuse a thread
+  join, delete or priority change in `tx_application_define()`). X09-X13 run time (across a
+  real 32-bit clock wrap through `tx_time_set()`), event flags, timers (whose callbacks find
+  their records through ThreadX's `_tx_timer_expired_timer_ptr`), thread flags and block
+  pools, also in `tx_application_define()`. Each program exits 0 only with no failure.
 
   ```sh
   cmake -S tests/threadx_linux -B build/threadx_linux -DTHREADX_PATH=<threadx>
@@ -361,9 +571,11 @@ passes.
 
 - **CMSIS-RTOS2, compiled** with the full warning set against `cmsis_os2.h`
   ([ARM-software/CMSIS_6](https://github.com/ARM-software/CMSIS_6), `CMSIS/RTOS2/Include`),
-  five ways: with the thread control-block sizes; without them (then
-  `rtosal_cmsis_thread_create_static` and `rtosal_cmsis_thread_delete_static` aren't
-  defined); with `RTOSAL_CMSIS_NO_THREADS`; against CMSIS-RTX's own header
+  seven ways: with the thread, timer and pool control-block sizes; without them (then
+  `rtosal_cmsis_thread_create_static`, `rtosal_cmsis_timer_create_static`,
+  `rtosal_cmsis_pool_create_static` and their deletes aren't defined); with
+  `RTOSAL_CMSIS_NO_THREADS`; with `RTOSAL_CMSIS_NO_TIMERS`; with
+  `RTOSAL_CMSIS_NO_EVENT_FLAGS`; against CMSIS-RTX's own header
   ([ARM-software/CMSIS-RTX](https://github.com/ARM-software/CMSIS-RTX), tested with 5.9.1)
   with `RTOSAL_CMSIS_RTX`; and with both `RTOSAL_CMSIS_RTX` and `RTOSAL_CMSIS_NO_THREADS`.
   Any sizes do for the first; RTX needs nothing more (its `RTE_Components.h` is only
@@ -373,19 +585,26 @@ passes.
   F="-std=c99 -pedantic -Wall -Wextra -Wshadow -Wconversion -Wundef -Wstrict-prototypes -Wmissing-prototypes -Werror"
   OS2=<CMSIS_6>/CMSIS/RTOS2/Include
   RTX=<CMSIS-RTX>
-  gcc $F -Isrc -I$OS2 -DRTOSAL_CMSIS_THREAD_CB_SIZE=92 -DRTOSAL_CMSIS_SEMAPHORE_CB_SIZE=80 -c src/rtosal_cmsis.c
+  gcc $F -Isrc -I$OS2 -DRTOSAL_CMSIS_THREAD_CB_SIZE=92 -DRTOSAL_CMSIS_SEMAPHORE_CB_SIZE=80 -DRTOSAL_CMSIS_TIMER_CB_SIZE=52 -DRTOSAL_CMSIS_POOL_CB_SIZE=116 -c src/rtosal_cmsis.c
   gcc $F -Isrc -I$OS2 -c src/rtosal_cmsis.c
   gcc $F -Isrc -I$OS2 -DRTOSAL_CMSIS_NO_THREADS -c src/rtosal_cmsis.c
+  gcc $F -Isrc -I$OS2 -DRTOSAL_CMSIS_NO_TIMERS -c src/rtosal_cmsis.c
+  gcc $F -Isrc -I$OS2 -DRTOSAL_CMSIS_NO_EVENT_FLAGS -c src/rtosal_cmsis.c
   gcc $F -Isrc -I$OS2 -DRTOSAL_CMSIS_RTX -I$RTX/Include -I$RTX/Config -c src/rtosal_cmsis.c
   gcc $F -Isrc -I$OS2 -DRTOSAL_CMSIS_RTX -DRTOSAL_CMSIS_NO_THREADS -I$RTX/Include -I$RTX/Config -c src/rtosal_cmsis.c
   ```
 
   After each `RTOSAL_CMSIS_NO_THREADS` build, `nm -u rtosal_cmsis.o` must list none of
-  `osThreadNew`, `osThreadTerminate`, `osThreadSuspend` and `osThreadResume`.
+  `osThreadNew`, `osThreadTerminate`, `osThreadSuspend` and `osThreadResume`; after the
+  `RTOSAL_CMSIS_NO_TIMERS` build no `osTimer` function, and after the
+  `RTOSAL_CMSIS_NO_EVENT_FLAGS` build no `osEventFlags` function.
 
 ## Adding an RTOS
 
-1. `src/rtosal_<name>.h` / `.c`, including `rtosal.h` and the RTOS's own headers only.
+1. `src/rtosal_<name>.h` / `.c`, including `rtosal.h` (which brings `<stdbool.h>` and
+   `<stdint.h>`) and the RTOS's own headers only. The `.c` may also include OpenRTOSAL's
+   internal `src/rtosal_time_math.h` (ticks to milliseconds, a tick count combined with its
+   overflow count, a one-shot timer's expiry), which isn't part of the API.
 2. The three functions above, with the same names and arguments: the lock waits as long as
    it takes, returns `false` for NULL and for an RTOS error, and is never taken from an
    interrupt; the wake returns at once; the wait rounds up and never spins. Then, where the
@@ -408,13 +627,33 @@ passes.
      ([QUEUES.md](QUEUES.md));
    - threads: their four creation helpers, `thread_join`, `thread_self`,
      `thread_set_priority`, `thread_suspend` and `thread_resume`
-     ([THREADS.md](THREADS.md)).
+     ([THREADS.md](THREADS.md));
+   - time: `time_ms`, `time_ms64` where the RTOS has a count that wide, and
+     `time_ms_from_isr` where it has interrupts ([TIME.md](TIME.md));
+   - event flags: their four creation helpers, `event_flags_set`, `event_flags_set_from_isr`,
+     `event_flags_clear`, `event_flags_get` and `event_flags_wait`, with the usable bits in
+     `RTOSAL_<NAME>_EVENT_FLAGS_BITS` ([EVENT_FLAGS.md](EVENT_FLAGS.md));
+   - thread flags: `thread_flags_set`, `thread_flags_set_from_isr`, `thread_flags_wait`,
+     `thread_flags_clear` and `thread_flags_get`, with `RTOSAL_<NAME>_THREAD_FLAGS_BITS`
+     ([EVENT_FLAGS.md](EVENT_FLAGS.md));
+   - timers: their four creation helpers, `timer_start`, `timer_stop`, `timer_set_period` and
+     `timer_is_active` ([TIMERS.md](TIMERS.md));
+   - memory pools: their four creation helpers, `pool_alloc`, `pool_alloc_from_isr`,
+     `pool_free`, `pool_free_from_isr` and `pool_available`, with `RTOSAL_<NAME>_POOL_ALIGN`
+     and `RTOSAL_<NAME>_POOL_WORDS(block_size, count)` ([POOLS.md](POOLS.md));
+   - a gate macro `RTOSAL_<NAME>_HAS_<FEATURE>` for each of these features, defined as 0 or
+     1.
+
+   The `_from_isr` functions exist only where the RTOS has interrupts.
 
    Calls that wait take `RTOSAL_NO_WAIT`, `RTOSAL_WAIT_FOREVER` or milliseconds. Each
    function returns NULL (or `false`) on failure; one the RTOS's configuration can't support
-   isn't declared.
-3. A usage block in the header, rows in the tables above and in the topic files, the
-   INTERFACE library in [CMakeLists.txt](CMakeLists.txt), and a test where it can run.
+   isn't declared. The header's comments stay short: a file comment of at most 12 lines
+   (what the adapter covers, how to build it, where its docs are), and at most two lines per
+   function, type or gate macro (what it does, what it returns, where it may be called).
+3. A `docs/<name>.md` page (setup, gates and the settings they need, where each function may
+   be called, limits, what isn't tested), rows in the tables above and in the topic files,
+   the INTERFACE library in [CMakeLists.txt](CMakeLists.txt), and a test where it can run.
 
 ## License
 

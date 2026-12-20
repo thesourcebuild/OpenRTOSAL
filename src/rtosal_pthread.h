@@ -1,137 +1,12 @@
 /**
  * @file rtosal_pthread.h
- * @brief OpenRTOSAL with POSIX threads (Linux, macOS, other POSIX hosts): OpenRTOSAL's own
- *        mutex (with a timed lock, and recursive) as the lock, a condition variable with a
- *        flag as the wake, its wait, semaphores, queues, threads, and helpers that create
- *        them.
+ * @brief OpenRTOSAL with POSIX threads (Linux, macOS): the lock, the wake and its wait,
+ *        mutexes, semaphores, queues, threads, time, event flags, thread flags, timers and
+ *        memory pools, OpenRTOSAL's own on pthread mutexes and condition variables.
  *
- * Build: CMake links rtosal_pthread (which adds the threads library); elsewhere add
- * rtosal_pthread.c and src/ to the build, and the threads library. A file that includes this
- * header in a strict C99 build defines _POSIX_C_SOURCE 200809L before any include.
- *
- * Usage, the lock and the wake:
- *
- *   static rtosal_pthread_mutex_t s_mutex;
- *   static rtosal_pthread_wake_t s_wake;
- *   rtosal_pthread_wake_t *wake;
- *
- *   owlink_set_lock(&wifi, rtosal_pthread_lock, rtosal_pthread_mutex_create_static(&s_mutex));
- *   wake = rtosal_pthread_wake_create_static(&s_wake);
- *   if (wake != NULL)                                  // a NULL wake would make wait spin
- *   {
- *     <library>_set_wake(rtosal_pthread_wake, wake);
- *   }
- *   for (;;)                                           // in the thread that waits
- *   {
- *     if (rtosal_pthread_wait(wake, owlink_poll(&wifi)))
- *     {
- *       owlink_wake(&wifi);
- *     }
- *   }
- *
- * Creating: _create_static(&storage) in memory you give, _create_heap() where the helper
- * allocates it (with malloc()); NULL on failure. End each object with its own pair:
- * _delete_static for _create_static, _delete_heap for _create_heap. Create an object once;
- * end it only when no thread holds or waits on it and after the library has let go of it.
- * The mutex, the semaphore, the queue and the wake must come from these helpers (the wake's
- * condition variable is set to the monotonic clock there), and the thread records from the
- * thread helpers.
- *
- * The mutex (MUTEXES.md) is OpenRTOSAL's own: a pthread mutex and a condition variable, an
- * owner and a depth. Only a mutex made by rtosal_pthread_mutex_create_static() / _heap() (or
- * the recursive helpers) works: since 0.3.0 the lock no longer takes a raw pthread_mutex_t.
- * Each call first checks the object's first 4 bytes (read with memcpy()) for the mutex's own
- * value and returns false otherwise, so a raw pthread_mutex_t, or a mutex ended by
- * _delete_static(), is refused in practice: not by guarantee (those bytes could hold any
- * value), and only while the memory still exists (using a mutex after _delete_heap() is a
- * use-after-free). The semaphore and the queue have values of their own, so neither passes
- * as a mutex. A second lock by the owner of a plain mutex returns false at once (no
- * deadlock); a recursive mutex counts it, up to UINT32_MAX locks, each needing its own
- * unlock. An unlock by a thread that doesn't hold it returns false. No priority inheritance.
- * Delete returns false while the mutex is held or a thread waits on it.
- *
- *   static rtosal_pthread_mutex_t s_m;
- *   rtosal_pthread_mutex_t *m = rtosal_pthread_mutex_create_static(&s_m);
- *
- *   if (rtosal_pthread_mutex_lock(m, 100U))                   // up to 100 ms
- *   {
- *     ...
- *     (void)rtosal_pthread_mutex_unlock(m);
- *   }
- *
- * Calls that wait take ms: RTOSAL_NO_WAIT (0) doesn't wait, RTOSAL_WAIT_FOREVER waits until
- * done, anything else up to that many milliseconds. Side by side with rtosal_pthread_wait():
- * there 0 still sleeps a millisecond, and there is no forever (0xFFFFFFFF is about 49.7
- * days); here rtosal_pthread_queue_receive(q, &m, <library>_poll()) returns at once when the
- * poll returns 0. Deadlines are on CLOCK_MONOTONIC. macOS has no pthread_condattr_setclock():
- * there they are on CLOCK_REALTIME, so a step of the wall clock can lengthen or shorten one
- * wait. A wait that ends in an error other than its timeout returns false. Every function
- * here is declared on every POSIX build (no configuration gates); none may be called from an
- * interrupt (on a host: a signal handler). Tested on Linux.
- *
- * Semaphores (SEMAPHORES.md), binary (max 1) and counting:
- *
- *   rtosal_pthread_semaphore_t *s = rtosal_pthread_semaphore_create_heap(1U, 0U);
- *   (void)rtosal_pthread_semaphore_give(s);                    // false at max
- *   if (rtosal_pthread_semaphore_take(s, 100U)) { ... }        // up to 100 ms
- *
- * max 0, initial above max, or NULL storage give NULL. They are OpenRTOSAL's own (macOS has
- * no unnamed sem_t). A host has no _give_from_isr.
- *
- * Queues (QUEUES.md): length items of item_size bytes, copied in and out, first in first out:
- *
- *   static rtosal_pthread_queue_t s_queue;
- *   static unsigned char s_items[8U * sizeof(msg_t)];
- *   rtosal_pthread_queue_t *q = rtosal_pthread_queue_create_static(&s_queue, s_items,
- *                                                                 sizeof(msg_t), 8U);
- *   (void)rtosal_pthread_queue_send(q, &msg, RTOSAL_NO_WAIT);           // a producer
- *   if (rtosal_pthread_queue_receive(q, &msg, RTOSAL_WAIT_FOREVER))     // the consumer
- *   { ... }
- *
- * item_size or length 0, NULL storage or buffer, or item_size * length (for _heap, plus the
- * control block) above UINT32_MAX give NULL, with nothing allocated. A NULL item gives
- * false. Peek copies the oldest item without taking it and never waits. Reset only while no
- * thread is blocked sending: such a sender would then send into the emptied queue. Delete
- * returns false while a thread waits on the queue. A host has no _send_from_isr.
- *
- * The queue wake (rtosal_wake_fn_t) sends arg->item to arg->queue without waiting; it does
- * nothing for a NULL arg, queue or item, and drops the item when the queue is full (queue
- * wakes pile up, up to length). Keep the rtosal_pthread_queue_wake_t and its item alive
- * while a library holds the hook, and treat any item received as a reason to poll:
- *
- *   static rtosal_pthread_queue_wake_t s_qwake;      // .queue = q, .item = &s_poll_msg
- *
- *   <library>_set_wake(rtosal_pthread_queue_wake, &s_qwake);
- *   for (;;)                                         // in the thread that polls
- *   {
- *     if (rtosal_pthread_queue_receive(q, &msg, <library>_poll()))
- *     {
- *       ...                                          // handle msg unless it is the poll's
- *     }
- *   }
- *
- * Threads (THREADS.md):
- *
- *   static void worker(void *arg) { ... }            // returning ends the thread
- *
- *   rtosal_pthread_thread_t *t = rtosal_pthread_thread_create_heap(0U, worker, &ctx, 0,
- *                                                                  NULL);
- *   if (rtosal_pthread_thread_join(t))              // waits until worker() has returned
- *   {
- *     (void)rtosal_pthread_thread_delete_heap(t);
- *   }
- *
- * Join waits until the thread has ended; joining again returns true again, several threads
- * may join one at once, and joining yourself returns false. Delete releases a thread once it
- * has ended: a thread can't be stopped safely here, so delete returns false (and releases
- * nothing) while it runs, and from inside the thread itself; delete only after every join
- * has returned. The priority is under the creating thread's policy and within
- * sched_get_priority_min() .. _max() of that policy (Linux's SCHED_OTHER: only 0); out of
- * range, create gives NULL and set_priority false. The name is ignored. A static stack must
- * be at least PTHREAD_STACK_MIN (128 KiB on arm64 Linux) and page-aligned (glibc doesn't
- * check); stack_bytes 0 gives NULL for _create_static, and the system's default stack for
- * _create_heap. self() is NULL in a thread OpenRTOSAL didn't create. POSIX has no suspend or
- * resume.
+ * Build: link rtosal_pthread (CMake), or add rtosal_pthread.c, src/ and the threads library;
+ * a strict C99 file that includes this header defines _POSIX_C_SOURCE 200809L first.
+ * Details: docs/posix.md; shared rules: the topic docs (README.md lists them).
  *
  * SPDX-License-Identifier: MIT
  */
@@ -140,7 +15,34 @@
 #define RTOSAL_PTHREAD_H
 
 #include <pthread.h>
+#include <stddef.h>
 #include "rtosal.h"
+
+/** Gates (docs/posix.md): every feature is declared on POSIX. A host has no interrupts, so no
+ *  _from_isr function is declared and the _FROM_ISR gates are 0. */
+#define RTOSAL_PTHREAD_HAS_TIME_MS 1
+#define RTOSAL_PTHREAD_HAS_TIME_MS64 1
+#define RTOSAL_PTHREAD_HAS_TIME_MS_FROM_ISR 0
+#define RTOSAL_PTHREAD_HAS_EVENT_FLAGS 1
+#define RTOSAL_PTHREAD_HAS_EVENT_FLAGS_STATIC 1
+#define RTOSAL_PTHREAD_HAS_EVENT_FLAGS_HEAP 1
+#define RTOSAL_PTHREAD_HAS_EVENT_FLAGS_FROM_ISR 0
+#define RTOSAL_PTHREAD_HAS_TIMER 1
+#define RTOSAL_PTHREAD_HAS_TIMER_STATIC 1
+#define RTOSAL_PTHREAD_HAS_TIMER_HEAP 1
+#define RTOSAL_PTHREAD_HAS_THREAD_FLAGS 1
+#define RTOSAL_PTHREAD_HAS_THREAD_FLAGS_SELF 1
+#define RTOSAL_PTHREAD_HAS_THREAD_FLAGS_FROM_ISR 0
+#define RTOSAL_PTHREAD_HAS_POOL 1
+#define RTOSAL_PTHREAD_HAS_POOL_STATIC 1
+#define RTOSAL_PTHREAD_HAS_POOL_HEAP 1
+#define RTOSAL_PTHREAD_HAS_POOL_FROM_ISR 0
+
+/** The usable event-flag bits: all 32. */
+#define RTOSAL_PTHREAD_EVENT_FLAGS_BITS 0xFFFFFFFFU
+
+/** The usable thread-flag bits: all 32. */
+#define RTOSAL_PTHREAD_THREAD_FLAGS_BITS 0xFFFFFFFFU
 
 #ifdef __cplusplus
 extern "C" {
@@ -202,24 +104,99 @@ typedef struct
   const void *item;
 } rtosal_pthread_queue_wake_t;
 
-/** A thread's record (the handle). */
+/** A thread's record (the handle), with the thread's flags. */
 typedef struct
 {
-  pthread_t id;          /* written by pthread_create() in the creator */
+  pthread_t id;          /* under lock: stored by the thread and by its creator */
   rtosal_thread_fn_t entry;
   void *arg;
   bool ended;            /* under lock: the entry has returned */
   pthread_mutex_t lock;
-  pthread_cond_t cond;   /* broadcast when ended */
+  pthread_cond_t cond;   /* broadcast when ended, and when flags are set while it waits */
+  uint32_t flags;        /* under lock: the thread flags */
+  uint32_t flag_waiters; /* under lock: 1 while the thread waits for its flags */
 } rtosal_pthread_thread_t;
+
+/** Storage for event flags: OpenRTOSAL's own; only its helpers set them up. */
+typedef struct
+{
+  uint32_t magic;
+  pthread_mutex_t lock;
+  pthread_cond_t cond;   /* broadcast when bits are set */
+  uint32_t bits;
+  uint32_t waiters;
+} rtosal_pthread_event_flags_t;
+
+/** Storage for a timer: OpenRTOSAL's own, with a thread of its own that calls fn; only its
+ *  helpers set it up. */
+typedef struct
+{
+  uint32_t magic;
+  pthread_mutex_t lock;   /* guards the fields below */
+  pthread_cond_t cond;    /* broadcast on each change of state and after each call */
+  pthread_t thread;       /* the timer's thread */
+  rtosal_timer_fn_t fn;
+  void *arg;
+  uint32_t period;        /* ms */
+  bool periodic;
+  uint32_t state;         /* stopped, running, or deleted */
+  bool in_callback;       /* fn is running */
+  uint32_t generation;    /* one more on each start, stop and set_period */
+  uint64_t next_deadline; /* the next call, on rtosal_pthread_time_ms64()'s clock */
+  uint32_t waiters;       /* threads in stop, waiting for a call to end */
+} rtosal_pthread_timer_t;
+
+/** A word of a pool's buffer: its alignment is every block's. */
+typedef union
+{
+  uint64_t u64;
+  void *ptr;
+} rtosal_pthread_pool_word_t;
+
+/** Only for RTOSAL_PTHREAD_POOL_ALIGN: a word after a char. */
+typedef struct
+{
+  char c;
+  rtosal_pthread_pool_word_t w;
+} rtosal_pthread_pool_align_t;
+
+/** Every block's alignment: that of rtosal_pthread_pool_word_t (8; 4 on ABIs such as i386). */
+#define RTOSAL_PTHREAD_POOL_ALIGN ((uint32_t)offsetof(rtosal_pthread_pool_align_t, w))
+
+/** A block's place in a pool: @p block_size rounded up to RTOSAL_PTHREAD_POOL_ALIGN, at
+ *  least a pointer (a free block holds the next). */
+#define RTOSAL_PTHREAD_POOL_STRIDE(block_size)                                               \
+  (((((uint64_t)(block_size) < (uint64_t)sizeof(void *)) ? (uint64_t)sizeof(void *)          \
+                                                          : (uint64_t)(block_size)) +        \
+    RTOSAL_PTHREAD_POOL_ALIGN - 1U) / RTOSAL_PTHREAD_POOL_ALIGN * RTOSAL_PTHREAD_POOL_ALIGN)
+
+/** The length, in rtosal_pthread_pool_word_t, of a static pool's buffer for @p count blocks of
+ *  @p block_size bytes. */
+#define RTOSAL_PTHREAD_POOL_WORDS(block_size, count)                                         \
+  ((uint32_t)(((RTOSAL_PTHREAD_POOL_STRIDE(block_size) * (uint64_t)(count)) +                \
+               sizeof(rtosal_pthread_pool_word_t) - 1U) / sizeof(rtosal_pthread_pool_word_t)))
+
+/** Storage for a memory pool: OpenRTOSAL's own free list; only its helpers set it up. */
+typedef struct
+{
+  uint32_t magic;
+  pthread_mutex_t lock;
+  pthread_cond_t cond;    /* signalled when a block is freed */
+  void *free_list;        /* the first free block; each free block holds the next */
+  unsigned char *buffer;  /* count blocks, block_size bytes apart */
+  uint32_t block_size;    /* the stride: RTOSAL_PTHREAD_POOL_STRIDE() */
+  uint32_t count;
+  uint32_t free_count;
+  uint32_t waiters;
+} rtosal_pthread_pool_t;
+
+/* Every function below may be called from any thread, never from a signal handler; the timer
+ * functions not from a timer callback either (docs/posix.md). */
 
 /* ---- The lock, the wake and the wait ------------------------------------------------- */
 
-/** The lock (rtosal_lock_fn_t): @p mutex is an rtosal_pthread_mutex_t * made by a helper.
- *  take: rtosal_pthread_mutex_lock(mutex, RTOSAL_WAIT_FOREVER); else
- *  rtosal_pthread_mutex_unlock(mutex). False for NULL, an object that isn't a live mutex, a
- *  plain mutex its owner locks again, an unlock by a thread that doesn't hold it, or an
- *  error. */
+/** The lock (rtosal_lock_fn_t) on a mutex made by a helper: take locks it waiting forever,
+ *  else unlocks it; false for NULL, a non-mutex, a relock of a plain mutex, a non-owner. */
 bool rtosal_pthread_lock(void *mutex, bool take);
 
 /** The wake (rtosal_wake_fn_t): @p wake is the rtosal_pthread_wake_t * the waiting thread
@@ -242,11 +219,10 @@ rtosal_pthread_wake_t *rtosal_pthread_wake_create_heap(void);
 /** End a wake object made by _wake_create_heap() and free it, only once it ended. */
 bool rtosal_pthread_wake_delete_heap(rtosal_pthread_wake_t *wake);
 
-/* ---- Mutexes ------------------------------------------------------------------------- */
+/* ---- Mutexes (MUTEXES.md) ------------------------------------------------------------ */
 
-/** Lock @p mutex, waiting up to @p ms (RTOSAL_NO_WAIT: try once; RTOSAL_WAIT_FOREVER: until
- *  held): true if locked; false if not in time, NULL, not a live mutex, a plain mutex its
- *  owner locks again, a recursive one at UINT32_MAX, or an error. */
+/** Lock @p mutex, waiting up to @p ms: true if locked; false if not in time, NULL, not a live
+ *  mutex, a plain mutex its owner locks again, a recursive one at UINT32_MAX, or an error. */
 bool rtosal_pthread_mutex_lock(rtosal_pthread_mutex_t *mutex, uint32_t ms);
 
 /** Unlock @p mutex: true when done; false if the caller doesn't hold it, NULL, or not a live
@@ -289,7 +265,7 @@ rtosal_pthread_recursive_mutex_t *rtosal_pthread_recursive_mutex_create_heap(voi
 /** End a recursive mutex made by _create_heap() and free it, only once it ended. */
 bool rtosal_pthread_recursive_mutex_delete_heap(rtosal_pthread_recursive_mutex_t *mutex);
 
-/* ---- Semaphores ---------------------------------------------------------------------- */
+/* ---- Semaphores (SEMAPHORES.md) ------------------------------------------------------ */
 
 /** A semaphore in @p storage counting from @p initial up to @p max; NULL for NULL storage,
  *  max 0, initial above max, or on failure. */
@@ -317,10 +293,10 @@ bool rtosal_pthread_semaphore_take(rtosal_pthread_semaphore_t *semaphore, uint32
 /** The current count; 0 for NULL or not a live semaphore. */
 uint32_t rtosal_pthread_semaphore_count(rtosal_pthread_semaphore_t *semaphore);
 
-/* ---- Queues -------------------------------------------------------------------------- */
+/* ---- Queues (QUEUES.md) -------------------------------------------------------------- */
 
 /** A queue with its control block in @p storage and its items in @p buffer (item_size *
- *  length bytes); NULL by the rules above. */
+ *  length bytes); NULL for NULL, a size 0, or item_size * length above UINT32_MAX. */
 rtosal_pthread_queue_t *rtosal_pthread_queue_create_static(rtosal_pthread_queue_t *storage,
                                                            void *buffer, uint32_t item_size,
                                                            uint32_t length);
@@ -328,7 +304,7 @@ rtosal_pthread_queue_t *rtosal_pthread_queue_create_static(rtosal_pthread_queue_
 /** End a queue made by _create_static(): true when it ended; false while a thread waits. */
 bool rtosal_pthread_queue_delete_static(rtosal_pthread_queue_t *queue);
 
-/** A queue from one malloc() (control block and items); NULL by the rules above. */
+/** A queue from one malloc() (control block and items); NULL as _create_static(). */
 rtosal_pthread_queue_t *rtosal_pthread_queue_create_heap(uint32_t item_size, uint32_t length);
 
 /** End a queue made by _create_heap() and free it, only once it ended. */
@@ -355,11 +331,10 @@ bool rtosal_pthread_queue_reset(rtosal_pthread_queue_t *queue);
  *  item without waiting (dropped when full). */
 void rtosal_pthread_queue_wake(void *arg);
 
-/* ---- Threads ------------------------------------------------------------------------- */
+/* ---- Threads (THREADS.md) ------------------------------------------------------------ */
 
-/** A thread with its record in @p storage and its stack in @p stack (@p stack_bytes),
- *  running entry(arg) at once at @p priority; @p name is ignored. NULL for NULL storage,
- *  stack or entry, stack_bytes 0, a priority out of range, or on failure. */
+/** A thread (record in @p storage, stack in @p stack) running entry(arg) at once; @p name is
+ *  ignored. NULL for NULL, stack_bytes 0, a priority out of range, or on failure. */
 rtosal_pthread_thread_t *rtosal_pthread_thread_create_static(rtosal_pthread_thread_t *storage,
                                                              void *stack,
                                                              uint32_t stack_bytes,
@@ -391,6 +366,131 @@ rtosal_pthread_thread_t *rtosal_pthread_thread_self(void);
 /** Change the thread's priority, keeping its policy: true when done; false for NULL, out of
  *  that policy's range, or an error. */
 bool rtosal_pthread_thread_set_priority(rtosal_pthread_thread_t *thread, int priority);
+
+/* ---- Time (TIME.md) ------------------------------------------------------------------ */
+
+/** Milliseconds on CLOCK_MONOTONIC (an arbitrary origin), wrapping modulo 2^32: compare with
+ *  (uint32_t)(now - start) >= period. */
+uint32_t rtosal_pthread_time_ms(void);
+
+/** Milliseconds on CLOCK_MONOTONIC, the same count as rtosal_pthread_time_ms() without the
+ *  wrap. */
+uint64_t rtosal_pthread_time_ms64(void);
+
+/* ---- Event flags (EVENT_FLAGS.md) ---------------------------------------------------- */
+
+/** Event flags in @p storage, all bits clear; NULL for NULL or on failure. */
+rtosal_pthread_event_flags_t *rtosal_pthread_event_flags_create_static(
+    rtosal_pthread_event_flags_t *storage);
+
+/** End event flags made by _create_static(): true when they ended; false while a thread
+ *  waits on them. */
+bool rtosal_pthread_event_flags_delete_static(rtosal_pthread_event_flags_t *flags);
+
+/** Event flags from malloc(); NULL on failure. */
+rtosal_pthread_event_flags_t *rtosal_pthread_event_flags_create_heap(void);
+
+/** End event flags made by _create_heap() and free them, only once they ended. */
+bool rtosal_pthread_event_flags_delete_heap(rtosal_pthread_event_flags_t *flags);
+
+/** OR @p bits in, waking the waiters whose condition now holds: true when done; false for
+ *  NULL, bits 0, or not live event flags. */
+bool rtosal_pthread_event_flags_set(rtosal_pthread_event_flags_t *flags, uint32_t bits);
+
+/** Clear @p bits: true when done; false for NULL, bits 0, or not live event flags. */
+bool rtosal_pthread_event_flags_clear(rtosal_pthread_event_flags_t *flags, uint32_t bits);
+
+/** The bits set now; 0 for NULL or not live event flags. */
+uint32_t rtosal_pthread_event_flags_get(rtosal_pthread_event_flags_t *flags);
+
+/** Wait up to @p ms until any or all (@p mode) of @p bits are set: true if so, *got = the set
+ *  bits of @p bits (0 on false); RTOSAL_FLAGS_CLEAR clears them. False for bad bits or mode. */
+bool rtosal_pthread_event_flags_wait(rtosal_pthread_event_flags_t *flags, uint32_t bits,
+                                     uint32_t mode, uint32_t ms, uint32_t *got);
+
+/* ---- Thread flags (EVENT_FLAGS.md), in OpenRTOSAL's threads -------------------------- */
+
+/** OR @p bits into @p thread's flags, waking it if its wait now holds: true when done; false
+ *  for NULL or bits 0. */
+bool rtosal_pthread_thread_flags_set(rtosal_pthread_thread_t *thread, uint32_t bits);
+
+/** The calling thread waits for its flags, as rtosal_pthread_event_flags_wait(); false also in
+ *  a thread OpenRTOSAL didn't create. */
+bool rtosal_pthread_thread_flags_wait(uint32_t bits, uint32_t mode, uint32_t ms,
+                                      uint32_t *got);
+
+/** Clear the calling thread's @p bits: true when done; false for bits 0 or in a thread
+ *  OpenRTOSAL didn't create. */
+bool rtosal_pthread_thread_flags_clear(uint32_t bits);
+
+/** The calling thread's flags; 0 in a thread OpenRTOSAL didn't create. */
+uint32_t rtosal_pthread_thread_flags_get(void);
+
+/* ---- Timers (TIMERS.md): fn runs in the timer's own thread --------------------------- */
+
+/** A stopped timer in @p storage calling fn(arg) every @p period_ms ms (@p periodic) or once,
+ *  with its own thread; NULL for NULL storage or fn, period_ms 0, or on failure. */
+rtosal_pthread_timer_t *rtosal_pthread_timer_create_static(rtosal_pthread_timer_t *storage,
+                                                           rtosal_timer_fn_t fn, void *arg,
+                                                           uint32_t period_ms, bool periodic);
+
+/** End a timer made by _create_static(), waiting for a call in flight and its thread: true
+ *  when done; false for NULL, from its own callback, or while a stop waits. */
+bool rtosal_pthread_timer_delete_static(rtosal_pthread_timer_t *timer);
+
+/** A timer from malloc(), as _create_static(). */
+rtosal_pthread_timer_t *rtosal_pthread_timer_create_heap(rtosal_timer_fn_t fn, void *arg,
+                                                         uint32_t period_ms, bool periodic);
+
+/** End a timer made by _create_heap() and free it, only once it ended. */
+bool rtosal_pthread_timer_delete_heap(rtosal_pthread_timer_t *timer);
+
+/** Start the timer, or restart a running one: the next call period ms from now. True when
+ *  done; false for NULL or not a live timer. */
+bool rtosal_pthread_timer_start(rtosal_pthread_timer_t *timer);
+
+/** Stop the timer, then wait for a call in flight (not from its own callback): no call
+ *  follows. True when done, also when stopped; false for NULL or not a live timer. */
+bool rtosal_pthread_timer_stop(rtosal_pthread_timer_t *timer);
+
+/** Set the period: a running timer restarts from now with it, a stopped one keeps it for its
+ *  next start. True when done; false for NULL, period_ms 0, or not a live timer. */
+bool rtosal_pthread_timer_set_period(rtosal_pthread_timer_t *timer, uint32_t period_ms);
+
+/** Whether the timer runs (a one-shot stops just before its call); false for NULL or not a
+ *  live timer. */
+bool rtosal_pthread_timer_is_active(rtosal_pthread_timer_t *timer);
+
+/* ---- Memory pools (POOLS.md) --------------------------------------------------------- */
+
+/** A pool of @p count blocks of @p block_size bytes in @p buffer (@p buffer_words words, at
+ *  least RTOSAL_PTHREAD_POOL_WORDS()); NULL for NULL, 0, a short or misaligned buffer. */
+rtosal_pthread_pool_t *rtosal_pthread_pool_create_static(rtosal_pthread_pool_t *storage,
+                                                         rtosal_pthread_pool_word_t *buffer,
+                                                         uint32_t buffer_words,
+                                                         uint32_t block_size, uint32_t count);
+
+/** End a pool made by _create_static() (its blocks become invalid): true when it ended;
+ *  false while a thread waits in alloc. */
+bool rtosal_pthread_pool_delete_static(rtosal_pthread_pool_t *pool);
+
+/** A pool from one malloc() (control block and blocks); NULL for 0 or above UINT32_MAX
+ *  bytes. */
+rtosal_pthread_pool_t *rtosal_pthread_pool_create_heap(uint32_t block_size, uint32_t count);
+
+/** End a pool made by _create_heap() and free it, only once it ended. */
+bool rtosal_pthread_pool_delete_heap(rtosal_pthread_pool_t *pool);
+
+/** A free block, aligned to RTOSAL_PTHREAD_POOL_ALIGN, waiting up to @p ms for one; NULL if
+ *  none in time, NULL, or not a live pool. */
+void *rtosal_pthread_pool_alloc(rtosal_pthread_pool_t *pool, uint32_t ms);
+
+/** Return @p block to the pool: true when done; false for NULL or a pointer that isn't a
+ *  block of this pool (a double free is undefined). */
+bool rtosal_pthread_pool_free(rtosal_pthread_pool_t *pool, void *block);
+
+/** How many blocks are free now; 0 for NULL or not a live pool. */
+uint32_t rtosal_pthread_pool_available(rtosal_pthread_pool_t *pool);
 
 #ifdef __cplusplus
 }

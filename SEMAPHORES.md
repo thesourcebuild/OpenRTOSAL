@@ -97,7 +97,7 @@ if (rtosal_pthread_semaphore_take(free_bufs, RTOSAL_WAIT_FOREVER))   /* one buff
 `semaphore_take` takes a timeout `ms` by the rules for every call that waits:
 `RTOSAL_NO_WAIT` (0) tries once, `RTOSAL_WAIT_FOREVER` waits until taken, and any other
 value is rounded up to ticks, at least one. What "forever" is on each RTOS, and how long
-finite waits behave, is in [QUEUES.md](QUEUES.md#timeouts); it is the same for semaphores.
+finite waits behave, is in [TIME.md](TIME.md#timeouts); it is the same for semaphores.
 On ThreadX, in `tx_application_define()`, take only with `RTOSAL_NO_WAIT`: a take that would
 wait is refused there (`false`) as long as ThreadX's error checking is on, and is undefined
 in a build that defines `TX_DISABLE_ERROR_CHECKING`.
@@ -115,8 +115,9 @@ count below the limit? then `k_sem_give()`", and returns `false` at the limit. T
 only against other gives through OpenRTOSAL: a `k_sem_give()` called directly on the same
 semaphore isn't under that lock. It reads the `k_sem`'s `limit` field. In a thread, the whole
 is also wrapped in `k_sched_lock()` / `k_sched_unlock()`, so a woken taker of higher priority
-runs as soon as the give returns; in an interrupt there is no scheduler lock, and the
-interrupt's exit reschedules.
+runs as soon as the give returns. A cooperative giver (negative priority) is the exception:
+Zephyr doesn't preempt it, so the taker runs when the giver next waits or yields. In an
+interrupt there is no scheduler lock, and the interrupt's exit reschedules.
 
 The CMSIS-RTOS2 adapter on Zephyr's CMSIS layer doesn't have that lock: the layer itself
 checks "at the maximum" and then gives, in two steps, so two gives at the same moment near

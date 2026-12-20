@@ -1,14 +1,56 @@
 /**
  * @file rtosal_freertos.c
- * @brief OpenRTOSAL on FreeRTOS (see rtosal_freertos.h).
+ * @brief OpenRTOSAL on FreeRTOS (details: docs/freertos.md).
  *
  * SPDX-License-Identifier: MIT
  */
 
 #include "rtosal_freertos.h"
 
-/* The most bytes a queue or a heap thread may take: uint32_t, or size_t where that is
- * smaller. */
+#include <string.h>
+
+#include "rtosal_time_math.h"
+
+/* Time on ESP-IDF comes from esp_timer (not on its linux target, which runs the upstream
+ * path): there an interrupt's critical section doesn't keep the other core's tick away. */
+#if defined(ESP_PLATFORM) && !defined(CONFIG_IDF_TARGET_LINUX)
+#include "esp_timer.h"
+#define RTOSAL_FREERTOS_ESP_TIME 1
+#else
+#define RTOSAL_FREERTOS_ESP_TIME 0
+#endif
+
+/* The adapter's own lock (the list of live threads, timer records, pool free lists): ESP-IDF's
+ * own FreeRTOS guards them with a spinlock of its own (there vTaskSuspendAll() stops
+ * scheduling on one core only); elsewhere the kernel's critical section, which on multi-core
+ * takes the kernel's locks. The _ISR pair is the same lock in an interrupt. */
+#if defined(ESP_PLATFORM) && !defined(CONFIG_FREERTOS_SMP)
+#if RTOSAL_FREERTOS_HAS_THREAD || RTOSAL_FREERTOS_HAS_TIMER || RTOSAL_FREERTOS_HAS_POOL
+static portMUX_TYPE s_mux = portMUX_INITIALIZER_UNLOCKED;
+#endif
+#define RTOSAL_FREERTOS_LOCK() taskENTER_CRITICAL(&s_mux)
+#define RTOSAL_FREERTOS_UNLOCK() taskEXIT_CRITICAL(&s_mux)
+#define RTOSAL_FREERTOS_ISR_LOCK(saved)                                                         \
+  do                                                                                            \
+  {                                                                                             \
+    (saved) = 0U;                                                                               \
+    taskENTER_CRITICAL_ISR(&s_mux);                                                             \
+  } while (0)
+#define RTOSAL_FREERTOS_ISR_UNLOCK(saved)                                                       \
+  do                                                                                            \
+  {                                                                                             \
+    (void)(saved);                                                                              \
+    taskEXIT_CRITICAL_ISR(&s_mux);                                                              \
+  } while (0)
+#else
+#define RTOSAL_FREERTOS_LOCK() taskENTER_CRITICAL()
+#define RTOSAL_FREERTOS_UNLOCK() taskEXIT_CRITICAL()
+#define RTOSAL_FREERTOS_ISR_LOCK(saved) ((saved) = (UBaseType_t)taskENTER_CRITICAL_FROM_ISR())
+#define RTOSAL_FREERTOS_ISR_UNLOCK(saved) taskEXIT_CRITICAL_FROM_ISR(saved)
+#endif
+
+/* The most bytes a queue, a heap thread or a pool may take: uint32_t, or size_t where that
+ * is smaller. */
 #if (SIZE_MAX < UINT32_MAX)
 #define RTOSAL_FREERTOS_SIZE_LIMIT ((uint64_t)SIZE_MAX)
 #else
@@ -629,18 +671,6 @@ TaskHandle_t rtosal_freertos_wake_self(void)
 
 #if RTOSAL_FREERTOS_HAS_THREAD
 
-/* The list of live threads: ESP-IDF's own FreeRTOS guards it with a spinlock of its own
- * (there vTaskSuspendAll() stops scheduling on one core only); elsewhere the kernel's
- * critical section, which on multi-core takes the kernel's locks. */
-#if defined(ESP_PLATFORM) && !defined(CONFIG_FREERTOS_SMP)
-static portMUX_TYPE s_list_mux = portMUX_INITIALIZER_UNLOCKED;
-#define RTOSAL_FREERTOS_LIST_LOCK() taskENTER_CRITICAL(&s_list_mux)
-#define RTOSAL_FREERTOS_LIST_UNLOCK() taskEXIT_CRITICAL(&s_list_mux)
-#else
-#define RTOSAL_FREERTOS_LIST_LOCK() taskENTER_CRITICAL()
-#define RTOSAL_FREERTOS_LIST_UNLOCK() taskEXIT_CRITICAL()
-#endif
-
 /* Every thread OpenRTOSAL created and hasn't deleted, for self(). */
 static rtosal_freertos_thread_t *s_live = NULL;
 
@@ -683,7 +713,7 @@ rtosal_freertos_thread_t *rtosal_freertos_thread_self(void)
 
   if (task != NULL)
   {
-    RTOSAL_FREERTOS_LIST_LOCK();
+    RTOSAL_FREERTOS_LOCK();
     for (rec = s_live; (rec != NULL) && (self == NULL); rec = rec->next)
     {
       if (rtosal_freertos_task(rec) == task)
@@ -691,7 +721,7 @@ rtosal_freertos_thread_t *rtosal_freertos_thread_self(void)
         self = rec;
       }
     }
-    RTOSAL_FREERTOS_LIST_UNLOCK();
+    RTOSAL_FREERTOS_UNLOCK();
   }
 
   return self;
@@ -780,7 +810,7 @@ static bool rtosal_freertos_unlink(const rtosal_freertos_thread_t *thread)
   rtosal_freertos_thread_t **link = &s_live;
   bool found = false;
 
-  RTOSAL_FREERTOS_LIST_LOCK();
+  RTOSAL_FREERTOS_LOCK();
   while ((*link != NULL) && !found)
   {
     if (*link == thread)
@@ -793,7 +823,7 @@ static bool rtosal_freertos_unlink(const rtosal_freertos_thread_t *thread)
       link = &(*link)->next;
     }
   }
-  RTOSAL_FREERTOS_LIST_UNLOCK();
+  RTOSAL_FREERTOS_UNLOCK();
 
   return found;
 }
@@ -804,12 +834,12 @@ static bool rtosal_freertos_is_live(const rtosal_freertos_thread_t *thread)
   const rtosal_freertos_thread_t *rec;
   bool found = false;
 
-  RTOSAL_FREERTOS_LIST_LOCK();
+  RTOSAL_FREERTOS_LOCK();
   for (rec = s_live; (rec != NULL) && !found; rec = rec->next)
   {
     found = (rec == thread);
   }
-  RTOSAL_FREERTOS_LIST_UNLOCK();
+  RTOSAL_FREERTOS_UNLOCK();
 
   return found;
 }
@@ -867,10 +897,10 @@ static rtosal_freertos_thread_t *rtosal_freertos_start(rtosal_freertos_thread_t 
   {
     /* Linked before the task exists: a new thread of higher priority runs inside
      * xTaskCreateStatic() and may call self() at once. Its handle is &thread->tcb. */
-    RTOSAL_FREERTOS_LIST_LOCK();
+    RTOSAL_FREERTOS_LOCK();
     thread->next = s_live;
     s_live = thread;
-    RTOSAL_FREERTOS_LIST_UNLOCK();
+    RTOSAL_FREERTOS_UNLOCK();
     if (xTaskCreateStatic(rtosal_freertos_trampoline, name, depth, thread, priority, stack,
                           &thread->tcb) != NULL)
     {
@@ -995,3 +1025,988 @@ bool rtosal_freertos_thread_delete_heap(rtosal_freertos_thread_t *thread)
 #endif /* RTOSAL_FREERTOS_HAS_THREAD_HEAP */
 
 #endif /* RTOSAL_FREERTOS_HAS_THREAD */
+
+/* ---- Time --------------------------------------------------------------------------------- */
+
+/* The widths of the tick count and of the overflow count (a BaseType_t, read as unsigned),
+ * from the types: some ports, such as the POSIX one, fix TickType_t whatever the config says. */
+#define RTOSAL_FREERTOS_TICK_BITS ((uint32_t)(8U * sizeof(TickType_t)))
+#define RTOSAL_FREERTOS_OVERFLOW_BITS ((uint32_t)(8U * sizeof(UBaseType_t)))
+
+/* The combined count's width (64 or more: rtosal_oneshot_expired() masks nothing). */
+#define RTOSAL_FREERTOS_COUNT_BITS (RTOSAL_FREERTOS_TICK_BITS + RTOSAL_FREERTOS_OVERFLOW_BITS)
+
+#if !RTOSAL_FREERTOS_ESP_TIME || RTOSAL_FREERTOS_HAS_TIMER
+/* A tick count read with its overflow count, as one count: the ticks since the kernel started
+ * (from configINITIAL_TICK_COUNT), modulo 2^RTOSAL_FREERTOS_COUNT_BITS. */
+static uint64_t rtosal_freertos_combine(const TimeOut_t *state)
+{
+  return rtosal_ticks_combine((uint64_t)(UBaseType_t)state->xOverflowCount,
+                              (uint64_t)state->xTimeOnEntering, RTOSAL_FREERTOS_TICK_BITS,
+                              RTOSAL_FREERTOS_OVERFLOW_BITS);
+}
+
+/* The combined count now, from a task: vTaskSetTimeOutState() reads both counts together. */
+static uint64_t rtosal_freertos_count(void)
+{
+  TimeOut_t state;
+
+  vTaskSetTimeOutState(&state);
+  return rtosal_freertos_combine(&state);
+}
+#endif
+
+#if RTOSAL_FREERTOS_ESP_TIME
+
+/* esp_timer's microseconds since boot (64 bits, from any context) as milliseconds. */
+static uint64_t rtosal_freertos_esp_ms(void)
+{
+  return (uint64_t)esp_timer_get_time() / 1000U;
+}
+
+uint32_t rtosal_freertos_time_ms(void)
+{
+  return (uint32_t)rtosal_freertos_esp_ms(); /* modulo 2^32 */
+}
+
+uint64_t rtosal_freertos_time_ms64(void)
+{
+  return rtosal_freertos_esp_ms();
+}
+
+uint32_t rtosal_freertos_time_ms_from_isr(void)
+{
+  return (uint32_t)rtosal_freertos_esp_ms();
+}
+
+#else
+
+/* A combined count as milliseconds (no overflow in the multiply). */
+static uint64_t rtosal_freertos_ms(uint64_t ticks)
+{
+  return rtosal_ticks_to_ms64(ticks, (uint32_t)configTICK_RATE_HZ);
+}
+
+uint32_t rtosal_freertos_time_ms(void)
+{
+  return (uint32_t)rtosal_freertos_ms(rtosal_freertos_count()); /* modulo 2^32 */
+}
+
+#if RTOSAL_FREERTOS_HAS_TIME_MS64
+uint64_t rtosal_freertos_time_ms64(void)
+{
+  return rtosal_freertos_ms(rtosal_freertos_count());
+}
+#endif
+
+uint32_t rtosal_freertos_time_ms_from_isr(void)
+{
+  TimeOut_t state;
+  UBaseType_t saved;
+
+  /* vTaskSetTimeOutState() without its task-level critical section ("internal use" in
+   * task.h); the interrupt's critical section keeps the tick away, on SMP too. */
+  saved = (UBaseType_t)taskENTER_CRITICAL_FROM_ISR();
+  vTaskInternalSetTimeOutState(&state);
+  taskEXIT_CRITICAL_FROM_ISR(saved);
+
+  return (uint32_t)rtosal_freertos_ms(rtosal_freertos_combine(&state));
+}
+
+#endif /* RTOSAL_FREERTOS_ESP_TIME */
+
+/* ---- Flags (event flags and thread flags) ------------------------------------------------- */
+
+#if RTOSAL_FREERTOS_HAS_EVENT_FLAGS || RTOSAL_FREERTOS_HAS_THREAD_FLAGS
+
+/* Bits a set or clear takes: not 0, and only usable ones. */
+static bool rtosal_freertos_bits_ok(uint32_t bits, uint32_t usable)
+{
+  return (bits != 0U) && ((bits & ~usable) == 0U);
+}
+
+/* What a wait takes: usable bits and no mode bit besides ALL and CLEAR. */
+static bool rtosal_freertos_wait_ok(uint32_t bits, uint32_t mode, uint32_t usable)
+{
+  return rtosal_freertos_bits_ok(bits, usable) &&
+         ((mode & ~(RTOSAL_FLAGS_ALL | RTOSAL_FLAGS_CLEAR)) == 0U);
+}
+
+/* Whether value holds any (or with RTOSAL_FLAGS_ALL, all) of bits. */
+static bool rtosal_freertos_flags_met(uint32_t value, uint32_t bits, uint32_t mode)
+{
+  bool met;
+
+  if ((mode & RTOSAL_FLAGS_ALL) != 0U)
+  {
+    met = ((value & bits) == bits);
+  }
+  else
+  {
+    met = ((value & bits) != 0U);
+  }
+
+  return met;
+}
+
+/* A wait's *got: the bits waited for that were set, 0 when it failed; got may be NULL. */
+static void rtosal_freertos_flags_got(uint32_t *got, bool met, uint32_t value, uint32_t bits)
+{
+  if (got != NULL)
+  {
+    *got = met ? (value & bits) : 0U;
+  }
+}
+
+#endif
+
+/* ---- Event flags -------------------------------------------------------------------------- */
+
+#if RTOSAL_FREERTOS_HAS_EVENT_FLAGS
+
+/* End an event-flag group (the kernel frees a heap one): false for NULL. */
+static bool rtosal_freertos_flags_end(EventGroupHandle_t flags)
+{
+  bool done = false;
+
+  if (flags != NULL)
+  {
+    vEventGroupDelete(flags);
+    done = true;
+  }
+
+  return done;
+}
+
+#if RTOSAL_FREERTOS_HAS_EVENT_FLAGS_STATIC
+EventGroupHandle_t
+rtosal_freertos_event_flags_create_static(rtosal_freertos_event_flags_t *storage)
+{
+  EventGroupHandle_t flags = NULL;
+
+  if (storage != NULL)
+  {
+    flags = xEventGroupCreateStatic(storage);
+  }
+
+  return flags;
+}
+
+bool rtosal_freertos_event_flags_delete_static(EventGroupHandle_t flags)
+{
+  return rtosal_freertos_flags_end(flags);
+}
+#endif
+
+#if RTOSAL_FREERTOS_HAS_EVENT_FLAGS_HEAP
+EventGroupHandle_t rtosal_freertos_event_flags_create_heap(void)
+{
+  return xEventGroupCreate();
+}
+
+bool rtosal_freertos_event_flags_delete_heap(EventGroupHandle_t flags)
+{
+  return rtosal_freertos_flags_end(flags);
+}
+#endif
+
+bool rtosal_freertos_event_flags_set(EventGroupHandle_t flags, uint32_t bits)
+{
+  bool done = false;
+
+  /* Checked first: FreeRTOS asserts on its control bits and on 0. */
+  if ((flags != NULL) && rtosal_freertos_bits_ok(bits, RTOSAL_FREERTOS_EVENT_FLAGS_BITS))
+  {
+    (void)xEventGroupSetBits(flags, (EventBits_t)bits); /* the bits after: not a status */
+    done = true;
+  }
+
+  return done;
+}
+
+bool rtosal_freertos_event_flags_clear(EventGroupHandle_t flags, uint32_t bits)
+{
+  bool done = false;
+
+  if ((flags != NULL) && rtosal_freertos_bits_ok(bits, RTOSAL_FREERTOS_EVENT_FLAGS_BITS))
+  {
+    (void)xEventGroupClearBits(flags, (EventBits_t)bits); /* the bits before: not a status */
+    done = true;
+  }
+
+  return done;
+}
+
+uint32_t rtosal_freertos_event_flags_get(EventGroupHandle_t flags)
+{
+  uint32_t bits = 0U;
+
+  if (flags != NULL)
+  {
+    bits = (uint32_t)xEventGroupGetBits(flags); /* never a control bit */
+  }
+
+  return bits;
+}
+
+bool rtosal_freertos_event_flags_wait(EventGroupHandle_t flags, uint32_t bits, uint32_t mode,
+                                      uint32_t ms, uint32_t *got)
+{
+  const BaseType_t clear = ((mode & RTOSAL_FLAGS_CLEAR) != 0U) ? pdTRUE : pdFALSE;
+  const BaseType_t all = ((mode & RTOSAL_FLAGS_ALL) != 0U) ? pdTRUE : pdFALSE;
+  uint32_t value = 0U;
+  bool met = false;
+
+  if ((flags != NULL) && rtosal_freertos_wait_ok(bits, mode, RTOSAL_FREERTOS_EVENT_FLAGS_BITS))
+  {
+    /* The result is the bits when the wait ended, before any clear: the condition on it says
+     * whether the wait succeeded (FreeRTOS clears only then). */
+    if (ms == RTOSAL_WAIT_FOREVER)
+    {
+      /* With INCLUDE_vTaskSuspend 0, portMAX_DELAY is a finite wait: wait again. Each call
+       * blocks, so this never spins. */
+      while (!met)
+      {
+        value = (uint32_t)xEventGroupWaitBits(flags, (EventBits_t)bits, clear, all,
+                                              portMAX_DELAY);
+        met = rtosal_freertos_flags_met(value, bits, mode);
+      }
+    }
+    else
+    {
+      value = (uint32_t)xEventGroupWaitBits(flags, (EventBits_t)bits, clear, all,
+                                            rtosal_freertos_timeout(ms));
+      met = rtosal_freertos_flags_met(value, bits, mode);
+    }
+  }
+  rtosal_freertos_flags_got(got, met, value, bits);
+
+  return met;
+}
+
+#if RTOSAL_FREERTOS_HAS_EVENT_FLAGS_FROM_ISR
+bool rtosal_freertos_event_flags_set_from_isr(EventGroupHandle_t flags, uint32_t bits)
+{
+  BaseType_t woken = pdFALSE;
+  bool done = false;
+
+  if ((flags != NULL) && rtosal_freertos_bits_ok(bits, RTOSAL_FREERTOS_EVENT_FLAGS_BITS))
+  {
+    /* Queued to the timer task, which sets the bits: pdFAIL when its queue is full. */
+    done = (xEventGroupSetBitsFromISR(flags, (EventBits_t)bits, &woken) == pdPASS);
+    portYIELD_FROM_ISR(woken);
+  }
+
+  return done;
+}
+#endif
+
+#endif /* RTOSAL_FREERTOS_HAS_EVENT_FLAGS */
+
+/* ---- Timers ------------------------------------------------------------------------------- */
+
+#if RTOSAL_FREERTOS_HAS_TIMER
+
+/* A timer record's state: stopped or running as far as the adapter knows, then the steps of
+ * its delete. Changed under the adapter's lock; only the marker writes RELEASED. */
+#define RTOSAL_FREERTOS_TIMER_STOPPED 0U
+#define RTOSAL_FREERTOS_TIMER_RUNNING 1U
+#define RTOSAL_FREERTOS_TIMER_DELETE_REQUESTED 2U /* delete called, nothing queued yet */
+#define RTOSAL_FREERTOS_TIMER_DELETE_QUEUED 3U    /* xTimerDelete() queued */
+#define RTOSAL_FREERTOS_TIMER_MARKER_QUEUED 4U    /* the marker queued behind it */
+#define RTOSAL_FREERTOS_TIMER_RELEASED 5U         /* the marker ran: nothing is pending */
+
+/* The FreeRTOS timer of a record: its control block is the record's first member. */
+static TimerHandle_t rtosal_freertos_timer_handle(rtosal_freertos_timer_t *timer)
+{
+  return (TimerHandle_t)(void *)&timer->timer;
+}
+
+/* period_ms as timer ticks: rounded up, at least one (ms >= 1 gives >= 1); false for 0 or a
+ * period beyond TickType_t (checked in 64 bits). */
+static bool rtosal_freertos_period(uint32_t period_ms, TickType_t *period)
+{
+  const uint64_t ticks =
+      (((uint64_t)period_ms * (uint64_t)configTICK_RATE_HZ) + 999U) / 1000U;
+  bool fits = false;
+
+  if ((period_ms != 0U) && (ticks <= (uint64_t)portMAX_DELAY))
+  {
+    *period = (TickType_t)ticks;
+    fits = true;
+  }
+
+  return fits;
+}
+
+#if RTOSAL_FREERTOS_HAS_TIMER_STATIC
+
+/* Every timer's callback: finds the record by the timer's ID and calls fn(arg). It writes no
+ * state: a one-shot's end is inferred from its start tick. */
+static void rtosal_freertos_timer_call(TimerHandle_t handle)
+{
+  const rtosal_freertos_timer_t *timer = (const rtosal_freertos_timer_t *)pvTimerGetTimerID(handle);
+
+  if (timer != NULL)
+  {
+    timer->fn(timer->arg);
+  }
+}
+
+/* The marker, run by the timer task after the timer's DELETE: nothing is pending any more. */
+static void rtosal_freertos_timer_released(void *param, uint32_t unused)
+{
+  rtosal_freertos_timer_t *timer = (rtosal_freertos_timer_t *)param;
+
+  (void)unused;
+  RTOSAL_FREERTOS_LOCK();
+  timer->state = RTOSAL_FREERTOS_TIMER_RELEASED;
+  RTOSAL_FREERTOS_UNLOCK();
+}
+
+/* A stopped timer in a checked record (the create period is only a placeholder: start sends
+ * the record's period): the record, or NULL if FreeRTOS refuses. */
+static rtosal_freertos_timer_t *rtosal_freertos_timer_init(rtosal_freertos_timer_t *timer,
+                                                           rtosal_timer_fn_t fn, void *arg,
+                                                           TickType_t period, bool periodic)
+{
+  rtosal_freertos_timer_t *made = NULL;
+
+  timer->fn = fn;
+  timer->arg = arg;
+  timer->period = period;
+  timer->periodic = periodic;
+  timer->state = RTOSAL_FREERTOS_TIMER_STOPPED;
+  timer->start = 0U;
+  if (xTimerCreateStatic("rtosal", period, periodic ? pdTRUE : pdFALSE, (void *)timer,
+                         rtosal_freertos_timer_call, &timer->timer) != NULL)
+  {
+    made = timer;
+  }
+
+  return made;
+}
+
+#endif /* RTOSAL_FREERTOS_HAS_TIMER_STATIC */
+
+/* The record's state now, with a one-shot whose period has passed since its start latched to
+ * STOPPED (only RUNNING is replaced, never a step of the delete). The rule can say "not
+ * running" early by the timer task's lag, never late. */
+static uint8_t rtosal_freertos_timer_state(rtosal_freertos_timer_t *timer)
+{
+  const uint64_t now = rtosal_freertos_count();
+  uint8_t state;
+
+  RTOSAL_FREERTOS_LOCK();
+  state = timer->state;
+  if ((state == RTOSAL_FREERTOS_TIMER_RUNNING) && !timer->periodic &&
+      rtosal_oneshot_expired(now, timer->start, (uint64_t)timer->period,
+                             RTOSAL_FREERTOS_COUNT_BITS))
+  {
+    timer->state = RTOSAL_FREERTOS_TIMER_STOPPED;
+    state = RTOSAL_FREERTOS_TIMER_STOPPED;
+  }
+  RTOSAL_FREERTOS_UNLOCK();
+
+  return state;
+}
+
+/* Whether a state is before the delete (start, stop and set_period refuse after it). */
+static bool rtosal_freertos_timer_live(uint8_t state)
+{
+  return (state == RTOSAL_FREERTOS_TIMER_STOPPED) || (state == RTOSAL_FREERTOS_TIMER_RUNNING);
+}
+
+/* Send the period (xTimerChangePeriod() starts a dormant or expired timer and restarts a
+ * running one, the next call a period after the timer task takes it); record the start only
+ * when it was queued. */
+static bool rtosal_freertos_timer_send(rtosal_freertos_timer_t *timer, TickType_t period)
+{
+  const uint64_t now = rtosal_freertos_count(); /* read before: the rule is never late */
+  bool sent = false;
+
+  if (xTimerChangePeriod(rtosal_freertos_timer_handle(timer), period, 0U) == pdPASS)
+  {
+    RTOSAL_FREERTOS_LOCK();
+    timer->period = period;
+    timer->start = now;
+    timer->state = RTOSAL_FREERTOS_TIMER_RUNNING;
+    RTOSAL_FREERTOS_UNLOCK();
+    sent = true;
+  }
+
+  return sent;
+}
+
+#if RTOSAL_FREERTOS_HAS_TIMER_STATIC
+
+/* The delete for delete_static() and delete_heap(): queues whichever of the timer's DELETE
+ * and the marker behind it are still due, each once (a full queue: the next call queues it);
+ * true once the marker has run. */
+static bool rtosal_freertos_timer_release(rtosal_freertos_timer_t *timer)
+{
+  bool send = false;
+  bool released = false;
+
+  if (timer != NULL)
+  {
+    RTOSAL_FREERTOS_LOCK();
+    if (rtosal_freertos_timer_live(timer->state) ||
+        (timer->state == RTOSAL_FREERTOS_TIMER_DELETE_REQUESTED))
+    {
+      timer->state = RTOSAL_FREERTOS_TIMER_DELETE_QUEUED; /* before the send */
+      send = true;
+    }
+    RTOSAL_FREERTOS_UNLOCK();
+    if (send && (xTimerDelete(rtosal_freertos_timer_handle(timer), 0U) != pdPASS))
+    {
+      RTOSAL_FREERTOS_LOCK();
+      timer->state = RTOSAL_FREERTOS_TIMER_DELETE_REQUESTED; /* no marker can be queued */
+      RTOSAL_FREERTOS_UNLOCK();
+    }
+
+    /* The marker runs after the DELETE (the timer task's queue is FIFO, and from V10.4.4 the
+     * task never queues to itself) and after any callback in flight. It may run during the
+     * send (below the timer task, or with it on another core): only it writes RELEASED. */
+    send = false;
+    RTOSAL_FREERTOS_LOCK();
+    if (timer->state == RTOSAL_FREERTOS_TIMER_DELETE_QUEUED)
+    {
+      timer->state = RTOSAL_FREERTOS_TIMER_MARKER_QUEUED; /* before the send */
+      send = true;
+    }
+    RTOSAL_FREERTOS_UNLOCK();
+    if (send && (xTimerPendFunctionCall(rtosal_freertos_timer_released, (void *)timer, 0U, 0U) !=
+                 pdPASS))
+    {
+      RTOSAL_FREERTOS_LOCK();
+      if (timer->state == RTOSAL_FREERTOS_TIMER_MARKER_QUEUED)
+      {
+        timer->state = RTOSAL_FREERTOS_TIMER_DELETE_QUEUED;
+      }
+      RTOSAL_FREERTOS_UNLOCK();
+    }
+
+    RTOSAL_FREERTOS_LOCK();
+    released = (timer->state == RTOSAL_FREERTOS_TIMER_RELEASED);
+    RTOSAL_FREERTOS_UNLOCK();
+  }
+
+  return released;
+}
+
+rtosal_freertos_timer_t *rtosal_freertos_timer_create_static(rtosal_freertos_timer_t *storage,
+                                                             rtosal_timer_fn_t fn, void *arg,
+                                                             uint32_t period_ms, bool periodic)
+{
+  rtosal_freertos_timer_t *timer = NULL;
+  TickType_t period = 0U;
+
+  if ((storage != NULL) && (fn != NULL) && rtosal_freertos_period(period_ms, &period))
+  {
+    timer = rtosal_freertos_timer_init(storage, fn, arg, period, periodic);
+  }
+
+  return timer;
+}
+
+bool rtosal_freertos_timer_delete_static(rtosal_freertos_timer_t *timer)
+{
+  return rtosal_freertos_timer_release(timer);
+}
+
+#endif /* RTOSAL_FREERTOS_HAS_TIMER_STATIC */
+
+#if RTOSAL_FREERTOS_HAS_TIMER_HEAP
+rtosal_freertos_timer_t *rtosal_freertos_timer_create_heap(rtosal_timer_fn_t fn, void *arg,
+                                                           uint32_t period_ms, bool periodic)
+{
+  rtosal_freertos_timer_t *timer = NULL;
+  rtosal_freertos_timer_t *block;
+  TickType_t period = 0U;
+
+  /* A static timer in a record from the heap: the record and the timer, one block. */
+  if ((fn != NULL) && rtosal_freertos_period(period_ms, &period))
+  {
+    block = (rtosal_freertos_timer_t *)pvPortMalloc(sizeof(rtosal_freertos_timer_t));
+    if (block != NULL)
+    {
+      timer = rtosal_freertos_timer_init(block, fn, arg, period, periodic);
+      if (timer == NULL)
+      {
+        vPortFree(block);
+      }
+    }
+  }
+
+  return timer;
+}
+
+bool rtosal_freertos_timer_delete_heap(rtosal_freertos_timer_t *timer)
+{
+  bool done = rtosal_freertos_timer_release(timer);
+
+  if (done)
+  {
+    vPortFree(timer);
+  }
+
+  return done;
+}
+#endif
+
+bool rtosal_freertos_timer_start(rtosal_freertos_timer_t *timer)
+{
+  bool done = false;
+
+  if ((timer != NULL) && rtosal_freertos_timer_live(rtosal_freertos_timer_state(timer)))
+  {
+    done = rtosal_freertos_timer_send(timer, timer->period);
+  }
+
+  return done;
+}
+
+bool rtosal_freertos_timer_stop(rtosal_freertos_timer_t *timer)
+{
+  bool done = false;
+
+  /* Sent even when the record says stopped: a one-shot the timer task hasn't started yet
+   * would otherwise still fire. */
+  if ((timer != NULL) && rtosal_freertos_timer_live(rtosal_freertos_timer_state(timer)))
+  {
+    if (xTimerStop(rtosal_freertos_timer_handle(timer), 0U) == pdPASS)
+    {
+      RTOSAL_FREERTOS_LOCK();
+      timer->state = RTOSAL_FREERTOS_TIMER_STOPPED;
+      RTOSAL_FREERTOS_UNLOCK();
+      done = true;
+    }
+  }
+
+  return done;
+}
+
+bool rtosal_freertos_timer_set_period(rtosal_freertos_timer_t *timer, uint32_t period_ms)
+{
+  TickType_t period = 0U;
+  uint8_t state;
+  bool done = false;
+
+  if ((timer != NULL) && rtosal_freertos_period(period_ms, &period))
+  {
+    state = rtosal_freertos_timer_state(timer);
+    if (state == RTOSAL_FREERTOS_TIMER_RUNNING)
+    {
+      done = rtosal_freertos_timer_send(timer, period); /* restarts from now */
+    }
+    else if (state == RTOSAL_FREERTOS_TIMER_STOPPED)
+    {
+      RTOSAL_FREERTOS_LOCK();
+      timer->period = period; /* for the next start */
+      RTOSAL_FREERTOS_UNLOCK();
+      done = true;
+    }
+    else
+    {
+      /* delete has started: false */
+    }
+  }
+
+  return done;
+}
+
+bool rtosal_freertos_timer_is_active(rtosal_freertos_timer_t *timer)
+{
+  bool active = false;
+
+  if (timer != NULL)
+  {
+    active = (rtosal_freertos_timer_state(timer) == RTOSAL_FREERTOS_TIMER_RUNNING);
+  }
+
+  return active;
+}
+
+#endif /* RTOSAL_FREERTOS_HAS_TIMER */
+
+/* ---- Thread flags ------------------------------------------------------------------------- */
+
+#if RTOSAL_FREERTOS_HAS_THREAD_FLAGS
+
+bool rtosal_freertos_thread_flags_set(rtosal_freertos_thread_t *thread, uint32_t bits)
+{
+  bool done = false;
+
+  if ((thread != NULL) && rtosal_freertos_bits_ok(bits, RTOSAL_FREERTOS_THREAD_FLAGS_BITS))
+  {
+    done = (xTaskNotifyIndexed(rtosal_freertos_task(thread), RTOSAL_FREERTOS_FLAGS_INDEX, bits,
+                               eSetBits) == pdPASS); /* eSetBits always passes */
+  }
+
+  return done;
+}
+
+bool rtosal_freertos_thread_flags_set_from_isr(rtosal_freertos_thread_t *thread, uint32_t bits)
+{
+  BaseType_t woken = pdFALSE;
+  bool done = false;
+
+  if ((thread != NULL) && rtosal_freertos_bits_ok(bits, RTOSAL_FREERTOS_THREAD_FLAGS_BITS))
+  {
+    done = (xTaskNotifyIndexedFromISR(rtosal_freertos_task(thread), RTOSAL_FREERTOS_FLAGS_INDEX,
+                                      bits, eSetBits, &woken) == pdPASS);
+    portYIELD_FROM_ISR(woken);
+  }
+
+  return done;
+}
+
+bool rtosal_freertos_thread_flags_wait(uint32_t bits, uint32_t mode, uint32_t ms,
+                                       uint32_t *got)
+{
+  TimeOut_t timeout;
+  TickType_t remaining = rtosal_freertos_timeout(ms); /* finite waits only */
+  uint32_t value = 0U;
+  bool met = false;
+  bool waiting;
+
+  waiting = rtosal_freertos_wait_ok(bits, mode, RTOSAL_FREERTOS_THREAD_FLAGS_BITS) &&
+            (rtosal_freertos_thread_self() != NULL);
+  if (waiting)
+  {
+    vTaskSetTimeOutState(&timeout);
+  }
+  /* Only this thread clears its flags, and the clear reports what it took, so no bit is ever
+   * lost; the wait clears nothing (never xTaskNotifyWait()'s clear on exit). Each pass that
+   * doesn't end blocks until a notification, so this never spins. */
+  while (waiting)
+  {
+    value = (uint32_t)ulTaskNotifyValueClearIndexed(NULL, RTOSAL_FREERTOS_FLAGS_INDEX, 0U);
+    if (rtosal_freertos_flags_met(value, bits, mode))
+    {
+      if ((mode & RTOSAL_FLAGS_CLEAR) != 0U)
+      {
+        value = (uint32_t)ulTaskNotifyValueClearIndexed(NULL, RTOSAL_FREERTOS_FLAGS_INDEX, bits);
+      }
+      met = true;
+      waiting = false;
+    }
+    else if (ms == RTOSAL_NO_WAIT)
+    {
+      waiting = false;
+    }
+    else if (ms == RTOSAL_WAIT_FOREVER)
+    {
+      (void)xTaskNotifyWaitIndexed(RTOSAL_FREERTOS_FLAGS_INDEX, 0U, 0U, NULL, portMAX_DELAY);
+    }
+    else if (xTaskCheckForTimeOut(&timeout, &remaining) != pdFALSE)
+    {
+      waiting = false; /* timed out */
+    }
+    else
+    {
+      (void)xTaskNotifyWaitIndexed(RTOSAL_FREERTOS_FLAGS_INDEX, 0U, 0U, NULL, remaining);
+    }
+  }
+  rtosal_freertos_flags_got(got, met, value, bits);
+
+  return met;
+}
+
+bool rtosal_freertos_thread_flags_clear(uint32_t bits)
+{
+  bool done = false;
+
+  if (rtosal_freertos_bits_ok(bits, RTOSAL_FREERTOS_THREAD_FLAGS_BITS) &&
+      (rtosal_freertos_thread_self() != NULL))
+  {
+    (void)ulTaskNotifyValueClearIndexed(NULL, RTOSAL_FREERTOS_FLAGS_INDEX, bits);
+    done = true;
+  }
+
+  return done;
+}
+
+uint32_t rtosal_freertos_thread_flags_get(void)
+{
+  uint32_t bits = 0U;
+
+  if (rtosal_freertos_thread_self() != NULL)
+  {
+    bits = (uint32_t)ulTaskNotifyValueClearIndexed(NULL, RTOSAL_FREERTOS_FLAGS_INDEX, 0U);
+  }
+
+  return bits;
+}
+
+#endif /* RTOSAL_FREERTOS_HAS_THREAD_FLAGS */
+
+/* ---- Memory pools ------------------------------------------------------------------------- */
+
+#if RTOSAL_FREERTOS_HAS_POOL
+
+#if RTOSAL_FREERTOS_HAS_POOL_STATIC
+
+/* A pool's shape: the stride (block_size, at least a pointer for the free list, rounded up to
+ * RTOSAL_FREERTOS_POOL_ALIGN) and the bytes of count blocks; false for 0, a count beyond
+ * UBaseType_t (the semaphore's), or sizes beyond the limit (checked in 64 bits). */
+static bool rtosal_freertos_pool_shape(uint32_t block_size, uint32_t count, uint64_t extra,
+                                       uint32_t *stride, uint64_t *bytes)
+{
+  const uint64_t align = (uint64_t)RTOSAL_FREERTOS_POOL_ALIGN;
+  uint64_t size = (uint64_t)block_size;
+  bool fits = false;
+
+  if (size < (uint64_t)sizeof(void *))
+  {
+    size = (uint64_t)sizeof(void *);
+  }
+  size = ((size + align - 1U) / align) * align;
+  if ((block_size != 0U) && (count != 0U) && rtosal_freertos_fits_ubase(count) &&
+      (size <= (uint64_t)UINT32_MAX) &&
+      (((size * (uint64_t)count) + extra) <= RTOSAL_FREERTOS_SIZE_LIMIT))
+  {
+    *stride = (uint32_t)size;
+    *bytes = size * (uint64_t)count;
+    fits = true;
+  }
+
+  return fits;
+}
+
+/* Lay a pool out in a checked buffer: every block on the free list, in order, and the
+ * semaphore counting them. The pool, or NULL if FreeRTOS refuses. */
+static rtosal_freertos_pool_t *rtosal_freertos_pool_init(rtosal_freertos_pool_t *pool,
+                                                         uint8_t *buffer, uint32_t stride,
+                                                         uint32_t count)
+{
+  rtosal_freertos_pool_t *made = NULL;
+  void *next = NULL;
+  uint8_t *block;
+  uint32_t i;
+
+  pool->base = buffer;
+  pool->stride = stride;
+  pool->count = count;
+  for (i = count; i > 0U; i--) /* from the last: the list starts at the first block */
+  {
+    block = &buffer[(size_t)(i - 1U) * (size_t)stride];
+    (void)memcpy(block, &next, sizeof(next));
+    next = block;
+  }
+  pool->free = next;
+  pool->sem = xSemaphoreCreateCountingStatic((UBaseType_t)count, (UBaseType_t)count,
+                                             &pool->sem_buf);
+  if (pool->sem != NULL)
+  {
+    made = pool;
+  }
+
+  return made;
+}
+
+/* End a pool's semaphore: false for NULL. */
+static bool rtosal_freertos_pool_end(rtosal_freertos_pool_t *pool)
+{
+  bool done = false;
+
+  if (pool != NULL)
+  {
+    vSemaphoreDelete(pool->sem);
+    done = true;
+  }
+
+  return done;
+}
+
+#endif /* RTOSAL_FREERTOS_HAS_POOL_STATIC */
+
+/* Whether block is one of the pool's blocks: inside the buffer, on a block boundary. */
+static bool rtosal_freertos_pool_owns(const rtosal_freertos_pool_t *pool, const void *block)
+{
+  const uintptr_t base = (uintptr_t)pool->base;
+  const uintptr_t at = (uintptr_t)block;
+  bool owns = false;
+
+  if ((block != NULL) && (at >= base))
+  {
+    owns = ((uint64_t)(at - base) < ((uint64_t)pool->stride * (uint64_t)pool->count)) &&
+           (((at - base) % (uintptr_t)pool->stride) == 0U);
+  }
+
+  return owns;
+}
+
+/* Take the first free block (the caller has taken one from the semaphore, so there is one). */
+static void *rtosal_freertos_pool_pop(rtosal_freertos_pool_t *pool)
+{
+  void *block = pool->free;
+
+  (void)memcpy(&pool->free, block, sizeof(pool->free));
+  return block;
+}
+
+/* Put a block back at the front of the free list. */
+static void rtosal_freertos_pool_push(rtosal_freertos_pool_t *pool, void *block)
+{
+  (void)memcpy(block, &pool->free, sizeof(pool->free));
+  pool->free = block;
+}
+
+#if RTOSAL_FREERTOS_HAS_POOL_STATIC
+rtosal_freertos_pool_t *rtosal_freertos_pool_create_static(rtosal_freertos_pool_t *storage,
+                                                           rtosal_freertos_pool_word_t *buffer,
+                                                           uint32_t buffer_words,
+                                                           uint32_t block_size, uint32_t count)
+{
+  rtosal_freertos_pool_t *pool = NULL;
+  uint32_t stride = 0U;
+  uint64_t bytes = 0U;
+
+  if ((storage != NULL) && (buffer != NULL) &&
+      (((uintptr_t)buffer % (uintptr_t)RTOSAL_FREERTOS_POOL_ALIGN) == 0U) &&
+      rtosal_freertos_pool_shape(block_size, count, 0U, &stride, &bytes) &&
+      (((uint64_t)buffer_words * (uint64_t)sizeof(rtosal_freertos_pool_word_t)) >= bytes))
+  {
+    pool = rtosal_freertos_pool_init(storage, (uint8_t *)(void *)buffer, stride, count);
+  }
+
+  return pool;
+}
+
+bool rtosal_freertos_pool_delete_static(rtosal_freertos_pool_t *pool)
+{
+  return rtosal_freertos_pool_end(pool);
+}
+#endif
+
+#if RTOSAL_FREERTOS_HAS_POOL_HEAP
+
+/* A heap pool is one block: the record, then the blocks from the first aligned address after
+ * it (pvPortMalloc() aligns only to portBYTE_ALIGNMENT, so up to ALIGN - 1 bytes of pad). */
+#define RTOSAL_FREERTOS_POOL_EXTRA                                                              \
+  ((uint64_t)sizeof(rtosal_freertos_pool_t) + (uint64_t)RTOSAL_FREERTOS_POOL_ALIGN - 1U)
+
+rtosal_freertos_pool_t *rtosal_freertos_pool_create_heap(uint32_t block_size, uint32_t count)
+{
+  rtosal_freertos_pool_t *pool = NULL;
+  uint8_t *mem;
+  uintptr_t first;
+  uint32_t stride = 0U;
+  uint64_t bytes = 0U;
+
+  if (rtosal_freertos_pool_shape(block_size, count, RTOSAL_FREERTOS_POOL_EXTRA, &stride,
+                                 &bytes))
+  {
+    mem = (uint8_t *)pvPortMalloc((size_t)(bytes + RTOSAL_FREERTOS_POOL_EXTRA));
+    if (mem != NULL)
+    {
+      first = (uintptr_t)&mem[sizeof(rtosal_freertos_pool_t)];
+      first = ((first + (uintptr_t)RTOSAL_FREERTOS_POOL_ALIGN - 1U) /
+               (uintptr_t)RTOSAL_FREERTOS_POOL_ALIGN) *
+              (uintptr_t)RTOSAL_FREERTOS_POOL_ALIGN;
+      pool = rtosal_freertos_pool_init((rtosal_freertos_pool_t *)(void *)mem,
+                                       &mem[first - (uintptr_t)mem], stride, count);
+      if (pool == NULL)
+      {
+        vPortFree(mem);
+      }
+    }
+  }
+
+  return pool;
+}
+
+bool rtosal_freertos_pool_delete_heap(rtosal_freertos_pool_t *pool)
+{
+  bool done = rtosal_freertos_pool_end(pool);
+
+  if (done)
+  {
+    vPortFree(pool); /* the record and the blocks, one block */
+  }
+
+  return done;
+}
+
+#endif /* RTOSAL_FREERTOS_HAS_POOL_HEAP */
+
+void *rtosal_freertos_pool_alloc(rtosal_freertos_pool_t *pool, uint32_t ms)
+{
+  void *block = NULL;
+
+  /* The semaphore counts the free blocks: a take reserves one, then the list gives it. */
+  if ((pool != NULL) && rtosal_freertos_semaphore_take(pool->sem, ms))
+  {
+    RTOSAL_FREERTOS_LOCK();
+    block = rtosal_freertos_pool_pop(pool);
+    RTOSAL_FREERTOS_UNLOCK();
+  }
+
+  return block;
+}
+
+bool rtosal_freertos_pool_free(rtosal_freertos_pool_t *pool, void *block)
+{
+  bool done = false;
+
+  if ((pool != NULL) && rtosal_freertos_pool_owns(pool, block))
+  {
+    RTOSAL_FREERTOS_LOCK();
+    rtosal_freertos_pool_push(pool, block);
+    RTOSAL_FREERTOS_UNLOCK();
+    done = (xSemaphoreGive(pool->sem) == pdTRUE); /* false only for a double free */
+  }
+
+  return done;
+}
+
+uint32_t rtosal_freertos_pool_available(rtosal_freertos_pool_t *pool)
+{
+  uint32_t available = 0U;
+
+  if (pool != NULL)
+  {
+    available = (uint32_t)uxSemaphoreGetCount(pool->sem);
+  }
+
+  return available;
+}
+
+void *rtosal_freertos_pool_alloc_from_isr(rtosal_freertos_pool_t *pool)
+{
+  BaseType_t woken = pdFALSE;
+  UBaseType_t saved;
+  void *block = NULL;
+
+  if ((pool != NULL) && (xSemaphoreTakeFromISR(pool->sem, &woken) == pdTRUE))
+  {
+    RTOSAL_FREERTOS_ISR_LOCK(saved);
+    block = rtosal_freertos_pool_pop(pool);
+    RTOSAL_FREERTOS_ISR_UNLOCK(saved);
+    portYIELD_FROM_ISR(woken);
+  }
+
+  return block;
+}
+
+bool rtosal_freertos_pool_free_from_isr(rtosal_freertos_pool_t *pool, void *block)
+{
+  BaseType_t woken = pdFALSE;
+  UBaseType_t saved;
+  bool done = false;
+
+  if ((pool != NULL) && rtosal_freertos_pool_owns(pool, block))
+  {
+    RTOSAL_FREERTOS_ISR_LOCK(saved);
+    rtosal_freertos_pool_push(pool, block);
+    RTOSAL_FREERTOS_ISR_UNLOCK(saved);
+    done = (xSemaphoreGiveFromISR(pool->sem, &woken) == pdTRUE);
+    portYIELD_FROM_ISR(woken);
+  }
+
+  return done;
+}
+
+#endif /* RTOSAL_FREERTOS_HAS_POOL */

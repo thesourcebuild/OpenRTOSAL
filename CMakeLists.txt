@@ -15,10 +15,12 @@ if(CMAKE_SCRIPT_MODE_FILE AND NOT ESP_PLATFORM)
   return()
 endif()
 
-# ESP-IDF: the component OpenRTOSAL, with the FreeRTOS adapter (ESP-IDF is FreeRTOS).
+# ESP-IDF: the component OpenRTOSAL, with the FreeRTOS adapter (ESP-IDF is FreeRTOS). Its
+# time functions read esp_timer, which isn't a common requirement.
 if(ESP_PLATFORM)
   idf_component_register(SRCS "src/rtosal_freertos.c"
-                         INCLUDE_DIRS "src")
+                         INCLUDE_DIRS "src"
+                         PRIV_REQUIRES esp_timer)
   return()
 endif()
 

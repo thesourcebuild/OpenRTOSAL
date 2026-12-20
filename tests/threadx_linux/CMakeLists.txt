@@ -1,7 +1,7 @@
 # OpenRTOSAL's ThreadX adapter, run on ThreadX's Linux port (Linux, WSL; 64-bit works):
 #   cmake -S tests/threadx_linux -B build/threadx_linux -DTHREADX_PATH=<eclipse-threadx/threadx>
 #   cmake --build build/threadx_linux
-#   ./build/threadx_linux/rtosal_threadx_linux           X01-X07
+#   ./build/threadx_linux/rtosal_threadx_linux           X01-X07, X09-X13 (features.c)
 #   ./build/threadx_linux/rtosal_threadx_linux_nocheck   X08: built with TX_DISABLE_ERROR_CHECKING
 # Each prints "N checks, M failures" and exits 0 only with no failure.
 # Not part of the default ctest, since it needs ThreadX's sources.
@@ -26,7 +26,8 @@ set(RTOSAL_TX_WARNINGS -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wundef
                        -Wstrict-prototypes -Wmissing-prototypes -Werror)
 
 # The test and the adapter, with the full warning set as errors.
-add_executable(rtosal_threadx_linux main.c ${CMAKE_CURRENT_LIST_DIR}/../../src/rtosal_threadx.c)
+add_executable(rtosal_threadx_linux main.c features.c
+               ${CMAKE_CURRENT_LIST_DIR}/../../src/rtosal_threadx.c)
 target_include_directories(rtosal_threadx_linux PRIVATE ${CMAKE_CURRENT_LIST_DIR}/../../src)
 target_link_libraries(rtosal_threadx_linux PRIVATE threadx)
 target_compile_options(rtosal_threadx_linux PRIVATE ${RTOSAL_TX_WARNINGS})

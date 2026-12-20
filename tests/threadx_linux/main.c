@@ -18,16 +18,20 @@
  * X06 threads, in our memory and from the pool: a more urgent thread runs inside create and
  *     finds itself with self(); join twice, two joiners; self() NULL in a thread made with
  *     tx_thread_create(); set_priority; suspend and resume; delete of a running thread;
- *     delete and join from inside; invalid arguments; NULL handles.
+ *     suspended while it waits, with and without a resume before the wait ends (the resume
+ *     cancels the pending suspension: true); delete and join from inside; invalid arguments;
+ *     NULL handles.
  * X07 the timed lock (held by another thread: no wait, 200 ms, forever), the owner's second
  *     lock, the recursive mutex (also through rtosal_lock_fn_t), binary and counting
  *     semaphores.
- * X08 (main_nocheck.c, its own target) the thread refusals without ThreadX's error checking. */
+ * X08 (main_nocheck.c, its own target) the thread refusals without ThreadX's error checking.
+ * X09-X13 (features.c) time, event flags, timers, thread flags and block pools. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include "tx_api.h"
 #include "rtosal_threadx.h"
+#include "test_features.h"
 
 #define ADDS 20000L
 #define STACK_BYTES 16384U
@@ -505,6 +509,12 @@ typedef struct
   bool join;
 } inside_t;
 
+typedef struct
+{
+  volatile bool woken;
+  volatile bool after;
+} sleeper_t;
+
 static rtosal_threadx_thread_t s_t_storage[4];
 static ULONG s_t_stack[4][STACK_WORDS];
 static rtosal_threadx_wake_t s_gate_storage;
@@ -531,6 +541,14 @@ static void gate_entry(void *arg)
 {
   (void)arg;
   (void)rtosal_threadx_wait(s_gate, 10000U);
+}
+
+static void sleeper_entry(void *arg)
+{
+  sleeper_t *sleeper = (sleeper_t *)arg;
+
+  sleeper->woken = rtosal_threadx_wait(s_gate, 10000U);
+  sleeper->after = true;
 }
 
 static void joiner_entry(void *arg)
@@ -575,6 +593,7 @@ static void x06(void)
   probe_t lazy = { NULL, 0 };
   joiner_t joiners[2];
   inside_t inside = { NULL, true, true, true };
+  sleeper_t sleeper = { false, false };
   rtosal_threadx_thread_t *t;
   rtosal_threadx_thread_t *slow;
   rtosal_threadx_thread_t *j1;
@@ -650,6 +669,34 @@ static void x06(void)
   count = s_ticker;
   (void)tx_thread_sleep(3U);
   CHECK(s_ticker == count);
+
+  /* suspended while it waits, resumed before the wait ends: the resume cancels the pending
+   * suspension (true: ThreadX's TX_SUSPEND_LIFTED) and the thread runs on once woken */
+  s_gate = rtosal_threadx_wake_create_static(&s_gate_storage);
+  CHECK(s_gate != NULL);
+  sleeper.woken = false;
+  sleeper.after = false;
+  t = create(0, sleeper_entry, &sleeper, 10U, "sleeper"); /* more urgent: waits at once */
+  CHECK(t != NULL);
+  CHECK(rtosal_threadx_thread_suspend(t));
+  CHECK(rtosal_threadx_thread_resume(t));
+  rtosal_threadx_wake(s_gate);
+  CHECK(sleeper.woken && sleeper.after);
+  CHECK(rtosal_threadx_thread_join(t));
+  CHECK(rtosal_threadx_thread_delete_static(t));
+  /* not resumed: it is suspended when its wait ends, and runs on after a resume */
+  sleeper.woken = false;
+  sleeper.after = false;
+  t = create(0, sleeper_entry, &sleeper, 10U, "sleeper");
+  CHECK(t != NULL);
+  CHECK(rtosal_threadx_thread_suspend(t));
+  rtosal_threadx_wake(s_gate);
+  CHECK(!sleeper.after);
+  CHECK(rtosal_threadx_thread_resume(t));
+  CHECK(sleeper.woken && sleeper.after);
+  CHECK(rtosal_threadx_thread_join(t));
+  CHECK(rtosal_threadx_thread_delete_static(t));
+  CHECK(rtosal_threadx_wake_delete_static(s_gate));
 
   /* from inside: delete and join of itself are refused (storage reused after its delete) */
   t = create(0, inside_entry, &inside, 10U, "inside");
@@ -979,6 +1026,7 @@ static VOID controller(ULONG input)
   x07_mutex();
   x07_recursive();
   x07_semaphores();
+  features_run(&s_pool, &s_checks, &s_failures); /* X09-X13 */
 
   printf("%d checks, %d failures\n", s_checks, s_failures);
   exit((s_failures == 0) ? 0 : 1);
@@ -1022,6 +1070,8 @@ void tx_application_define(void *first_unused_memory)
   s_init_thread_delete_heap_refused = !rtosal_threadx_thread_delete_heap(s_init_thread_heap);
   s_init_set_priority_refused = !rtosal_threadx_thread_set_priority(s_init_thread, 20U);
   s_init_self_null = (rtosal_threadx_thread_self() == NULL);
+
+  features_define(&s_pool); /* X09-X13's objects made here */
 
   (void)tx_thread_create(&s_ctrl, s_name_ctrl, controller, 0U, s_stack_ctrl, STACK_BYTES,
                          CTRL_PRIORITY, CTRL_PRIORITY, TX_NO_TIME_SLICE, TX_AUTO_START);

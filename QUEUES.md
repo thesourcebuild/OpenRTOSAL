@@ -173,48 +173,23 @@ Each RTOS adds its own limits; anything outside them gives NULL:
 
 ## Timeouts
 
-`queue_send` and `queue_receive` take a timeout `ms` in milliseconds, as every call that
-waits for a mutex, a semaphore or a queue does:
+`queue_send` and `queue_receive` take a timeout `ms` in milliseconds, by the rules every call
+that waits follows ([TIME.md](TIME.md#timeouts)):
 
 - **`RTOSAL_NO_WAIT` (0):** don't wait: try once and return.
 - **`RTOSAL_WAIT_FOREVER` (`0xFFFFFFFF`):** wait until done.
-- **Any other value:** rounded up to the RTOS's ticks, at least one, and kept below its
-  "forever".
+- **Any other value:** rounded up to the RTOS's ticks, at least one, and capped at the longest
+  finite timeout the RTOS has, so it never turns into "forever".
 
-"Forever" on each RTOS:
+What "forever" is on each RTOS, the longest finite wait, and each RTOS's own points are in
+[TIME.md](TIME.md#timeouts). Two of them concern queues most: on Zephyr a reset of the queue
+ends a wait on it, even a forever one, with `false` ([below](#resetting-a-queue)); and on
+ThreadX a send or receive that would wait is refused in `tx_application_define()`
+([Per RTOS](#per-rtos)).
 
-- **FreeRTOS:** waits on `portMAX_DELAY` again and again, so it holds even with
-  `INCLUDE_vTaskSuspend 0`.
-- **CMSIS-RTOS2:** waits with `osWaitForever`, and again while the call ends with
-  `osErrorTimeout` and the kernel is running. On RTX and CMSIS-FreeRTOS, suspending or
-  resuming a thread that waits ends its wait early with that result; each new wait blocks,
-  so nothing spins. RTX can't block at all while its kernel isn't running (before
-  `osKernelStart()`, or with the kernel locked): a forever wait then returns `false`.
-- **ThreadX:** `TX_WAIT_FOREVER`.
-- **Zephyr:** `K_FOREVER`.
-- **POSIX threads and Win32:** no deadline.
-
-Other points per RTOS:
-
-- **FreeRTOS:** a call waits only in a task, with the scheduler running and not suspended.
-  With a 16-bit `TickType_t` a wait is capped at `0xFFFE` ticks, so a longer one ends early.
-- **CMSIS-RTOS2:** on RTX and CMSIS-FreeRTOS a finite wait may end early (`false`) when its
-  thread is suspended or resumed. On CMSIS-FreeRTOS no call with a timeout may run while the
-  kernel is locked: FreeRTOS asserts.
-- **ThreadX:** milliseconds become ticks with `TX_TIMER_TICKS_PER_SECOND` (100 unless the
-  build defines it), which must match the rate the port really ticks at.
-- **Zephyr:** without `CONFIG_TIMEOUT_64BIT` a wait is kept below `INT32_MAX` ticks, so a
-  longer one ends early (it never becomes `K_FOREVER`).
-- **POSIX threads:** deadlines are on `CLOCK_MONOTONIC`. macOS can't do that for a condition
-  variable, so there they are on `CLOCK_REALTIME`, and a step of the wall clock can lengthen
-  or shorten a wait.
-- **Win32:** deadlines are against `GetTickCount64()`, whose ticks are about 15.6 ms, so a
-  wait can end up to a tick early or late.
-
-**`rtosal_<rtos>_wait()` keeps its own rules.** The wait of the three functions in the
-README is not one of these calls: there 0 still sleeps one tick (a millisecond on the
-hosts), so a poll loop never spins, and there is no "forever" (`0xFFFFFFFF` is its longest
-wait, about 49.7 days). So, when a library's poll returns 0 ("poll me again now"):
+**`rtosal_<rtos>_wait()` keeps its own rules:** there 0 still sleeps one tick (a millisecond
+on the hosts), so a poll loop never spins. So, when a library's poll returns 0 ("poll me again
+now"):
 
 ```c
 (void)rtosal_freertos_wait(lib_poll());                  /* sleeps one tick */
@@ -250,9 +225,13 @@ It takes an `rtosal_<rtos>_queue_wake_t`, which holds the queue and the item to 
 typedef struct { QueueHandle_t queue; const void *item; } rtosal_freertos_queue_wake_t;
 ```
 
-(On the other adapters `queue` has that adapter's queue handle type.) An example with a
-library `lib` whose `lib_set_wake(fn, arg)` takes a wake hook and whose `lib_poll()` does its
-work and returns the milliseconds until it needs polling again:
+On the other adapters `queue` has that adapter's queue handle type: `osMessageQueueId_t` in
+`rtosal_cmsis_queue_wake_t`, `rtosal_threadx_queue_t *` in `rtosal_threadx_queue_wake_t`,
+`rtosal_zephyr_queue_t *` in `rtosal_zephyr_queue_wake_t`, `rtosal_pthread_queue_t *` in
+`rtosal_pthread_queue_wake_t`, and `rtosal_win32_queue_t *` in `rtosal_win32_queue_wake_t`.
+
+An example with a library `lib` whose `lib_set_wake(fn, arg)` takes a wake hook and whose
+`lib_poll()` does its work and returns the milliseconds until it needs polling again:
 
 ```c
 enum { MSG_POLL, MSG_DATA };
@@ -319,7 +298,9 @@ Otherwise the RTOSes differ:
   layer wakes them with an error.
 - **ThreadX** (`tx_queue_flush()`) resumes the blocked senders with success and throws their
   items away: their send returns `true`, and the item is lost.
-- **Zephyr** (`k_msgq_purge()`) wakes every blocked sender, and their sends return `false`.
+- **Zephyr** (`k_msgq_purge()`) wakes every thread blocked on the queue, senders and receivers
+  alike (a `k_msgq` has one wait queue): their calls return `false`, also with
+  `RTOSAL_WAIT_FOREVER`. So on Zephyr reset only when no thread waits on the queue at all.
 - **POSIX threads and Win32** wake the blocked senders, which then send into the emptied
   queue, and their sends return `true`.
 
@@ -356,7 +337,8 @@ for `_create_static`, `_delete_heap` for `_create_heap`. What each RTOS does oth
   in RTX's own memory sections, so `rtosal_cmsis_queue_create_static` gives NULL there.
 - **ThreadX:** `tx_queue_create()`, `tx_queue_send()`, `tx_queue_receive()`,
   `tx_queue_info_get()` (the count), `tx_queue_flush()`, `tx_queue_delete()`. No peek. The
-  queue must come from the helpers: its record also holds the item size. In
+  queue must come from the helpers: its record also holds the item size. The creates also work
+  in `tx_application_define()`; the deletes only in threads. In
   `tx_application_define()` a send or receive that would wait is refused (`false`), as long
   as ThreadX's error checking is on; a build that defines `TX_DISABLE_ERROR_CHECKING` loses
   that check, and such a call is then undefined there and in an interrupt: don't make it.

@@ -1,6 +1,6 @@
 /**
  * @file rtosal_win32.c
- * @brief OpenRTOSAL with Win32 threads (see rtosal_win32.h).
+ * @brief OpenRTOSAL with Win32 threads (docs/win32.md).
  *
  * SPDX-License-Identifier: MIT
  */
@@ -15,6 +15,14 @@
 #define RTOSAL_WIN32_MAGIC_MUTEX 0x52544C58U
 #define RTOSAL_WIN32_MAGIC_SEMAPHORE 0x52544C54U
 #define RTOSAL_WIN32_MAGIC_QUEUE 0x52544C50U
+#define RTOSAL_WIN32_MAGIC_EVENT_FLAGS 0x52544C44U
+#define RTOSAL_WIN32_MAGIC_TIMER 0x52544C4CU
+#define RTOSAL_WIN32_MAGIC_POOL 0x52544C48U
+
+/* A timer's state. */
+#define RTOSAL_WIN32_TIMER_STOPPED 0U
+#define RTOSAL_WIN32_TIMER_RUNNING 1U
+#define RTOSAL_WIN32_TIMER_DELETED 2U
 
 /** Whether the waited-for state holds, read under the object's lock. */
 typedef bool (*rtosal_win32_ready_fn)(const void *object);
@@ -84,6 +92,55 @@ static bool wait_until(PCONDITION_VARIABLE cond, PSRWLOCK lock, uint32_t *waiter
       }
     }
     *waiters -= 1U;
+  }
+
+  return ok;
+}
+
+/* A flag wait: the flags (read under their object's lock), the bits and the mode. */
+typedef struct
+{
+  const uint32_t *value;
+  uint32_t bits;
+  uint32_t mode;
+} flags_wait_t;
+
+/* Whether any (RTOSAL_FLAGS_ANY) or all (RTOSAL_FLAGS_ALL) of the bits are set. */
+static bool flags_hold(const void *object)
+{
+  const flags_wait_t *wait = (const flags_wait_t *)object;
+  uint32_t set = *wait->value & wait->bits;
+
+  return ((wait->mode & RTOSAL_FLAGS_ALL) != 0U) ? (set == wait->bits) : (set != 0U);
+}
+
+/* A flag wait's arguments: some bits, and no mode bit but ALL and CLEAR. */
+static bool flags_args_valid(uint32_t bits, uint32_t mode)
+{
+  return (bits != 0U) && ((mode & ~(RTOSAL_FLAGS_ALL | RTOSAL_FLAGS_CLEAR)) == 0U);
+}
+
+/* With @p lock held: wait_until() the flags in *value hold for @p bits and @p mode; then
+ * *got = *value & bits, and with RTOSAL_FLAGS_CLEAR those bits are cleared (by this waiter
+ * alone). *got stays as it is on false. */
+static bool flags_take(PCONDITION_VARIABLE cond, PSRWLOCK lock, uint32_t *value,
+                       uint32_t *waiters, uint32_t bits, uint32_t mode, uint32_t ms,
+                       uint32_t *got)
+{
+  flags_wait_t wait;
+  bool ok;
+
+  wait.value = value;
+  wait.bits = bits;
+  wait.mode = mode;
+  ok = wait_until(cond, lock, waiters, ms, flags_hold, &wait);
+  if (ok)
+  {
+    *got = *value & bits;
+    if ((mode & RTOSAL_FLAGS_CLEAR) != 0U)
+    {
+      *value &= ~bits;
+    }
   }
 
   return ok;
@@ -722,6 +779,13 @@ static unsigned __stdcall thread_start(void *arg)
   return 0U;
 }
 
+/* Whether the caller is the record's thread (not from self(), which is NULL in the thread if
+ * its TLS slot couldn't be set). The handle is stored before the thread is resumed. */
+static bool thread_is_caller(const rtosal_win32_thread_t *thread)
+{
+  return GetThreadId(thread->thread) == GetCurrentThreadId();
+}
+
 /* A thread created suspended: priority set, then resumed. NULL, with the thread gone, if
  * either fails. */
 static bool thread_begin(rtosal_win32_thread_t *thread, uint32_t stack_bytes, int priority)
@@ -771,6 +835,10 @@ rtosal_win32_thread_t *rtosal_win32_thread_create_heap(uint32_t stack_bytes,
       memory->entry = entry;
       memory->arg = arg;
       memory->cancel = 0;
+      InitializeSRWLock(&memory->flags_lock);
+      InitializeConditionVariable(&memory->flags_cond);
+      memory->flags = 0U;
+      memory->flag_waiters = 0U;
       if (thread_begin(memory, stack_bytes, priority))
       {
         thread = memory;
@@ -790,7 +858,7 @@ bool rtosal_win32_thread_delete_heap(rtosal_win32_thread_t *thread)
   bool done = false;
 
   /* Only once it has ended: a thread can't be stopped safely. */
-  if ((thread != NULL) && (thread != rtosal_win32_thread_self()) &&
+  if ((thread != NULL) && !thread_is_caller(thread) &&
       (WaitForSingleObject(thread->thread, 0U) == WAIT_OBJECT_0))
   {
     done = (CloseHandle(thread->thread) != FALSE);
@@ -805,7 +873,8 @@ bool rtosal_win32_thread_delete_heap(rtosal_win32_thread_t *thread)
 
 bool rtosal_win32_thread_join(rtosal_win32_thread_t *thread)
 {
-  return (thread != NULL) && (thread != rtosal_win32_thread_self()) &&
+  /* Joining itself would never return. */
+  return (thread != NULL) && !thread_is_caller(thread) &&
          (WaitForSingleObject(thread->thread, INFINITE) == WAIT_OBJECT_0);
 }
 
@@ -851,4 +920,708 @@ bool rtosal_win32_thread_suspend(rtosal_win32_thread_t *thread)
 bool rtosal_win32_thread_resume(rtosal_win32_thread_t *thread)
 {
   return (thread != NULL) && (ResumeThread(thread->thread) != (DWORD)-1);
+}
+
+/* ------------------------------------------------------------------------------------- */
+/*  Time                                                                                  */
+/* ------------------------------------------------------------------------------------- */
+
+uint64_t rtosal_win32_time_ms64(void)
+{
+  LARGE_INTEGER counter;
+  LARGE_INTEGER frequency;
+  uint64_t ms = 0U;
+
+  if ((QueryPerformanceFrequency(&frequency) != FALSE) &&
+      (QueryPerformanceCounter(&counter) != FALSE) && (frequency.QuadPart > 0))
+  {
+    const uint64_t c = (uint64_t)counter.QuadPart;
+    const uint64_t f = (uint64_t)frequency.QuadPart;
+
+    ms = ((c / f) * 1000U) + (((c % f) * 1000U) / f); /* c * 1000 could overflow */
+  }
+
+  return ms;
+}
+
+uint32_t rtosal_win32_time_ms(void)
+{
+  return (uint32_t)rtosal_win32_time_ms64(); /* modulo 2^32 */
+}
+
+/* ------------------------------------------------------------------------------------- */
+/*  Event flags                                                                           */
+/* ------------------------------------------------------------------------------------- */
+
+rtosal_win32_event_flags_t *rtosal_win32_event_flags_create_static(
+    rtosal_win32_event_flags_t *storage)
+{
+  if (storage != NULL)
+  {
+    (void)memset(storage, 0, sizeof(*storage));
+    InitializeSRWLock(&storage->lock);
+    InitializeConditionVariable(&storage->cond);
+    storage->magic = RTOSAL_WIN32_MAGIC_EVENT_FLAGS;
+  }
+
+  return storage;
+}
+
+bool rtosal_win32_event_flags_delete_static(rtosal_win32_event_flags_t *flags)
+{
+  bool done = false;
+
+  if (has_magic(flags, RTOSAL_WIN32_MAGIC_EVENT_FLAGS))
+  {
+    AcquireSRWLockExclusive(&flags->lock);
+    if (flags->waiters == 0U)
+    {
+      flags->magic = 0U;
+      done = true;
+    }
+    ReleaseSRWLockExclusive(&flags->lock);
+  }
+
+  return done;
+}
+
+rtosal_win32_event_flags_t *rtosal_win32_event_flags_create_heap(void)
+{
+  return rtosal_win32_event_flags_create_static(
+      (rtosal_win32_event_flags_t *)malloc(sizeof(rtosal_win32_event_flags_t)));
+}
+
+bool rtosal_win32_event_flags_delete_heap(rtosal_win32_event_flags_t *flags)
+{
+  bool done = rtosal_win32_event_flags_delete_static(flags);
+
+  if (done)
+  {
+    free(flags);
+  }
+
+  return done;
+}
+
+bool rtosal_win32_event_flags_set(rtosal_win32_event_flags_t *flags, uint32_t bits)
+{
+  bool done = false;
+
+  if ((bits != 0U) && has_magic(flags, RTOSAL_WIN32_MAGIC_EVENT_FLAGS))
+  {
+    AcquireSRWLockExclusive(&flags->lock);
+    flags->bits |= bits;
+    if (flags->waiters > 0U)
+    {
+      WakeAllConditionVariable(&flags->cond); /* each waiter checks its own bits */
+    }
+    done = true;
+    ReleaseSRWLockExclusive(&flags->lock);
+  }
+
+  return done;
+}
+
+bool rtosal_win32_event_flags_clear(rtosal_win32_event_flags_t *flags, uint32_t bits)
+{
+  bool done = false;
+
+  if ((bits != 0U) && has_magic(flags, RTOSAL_WIN32_MAGIC_EVENT_FLAGS))
+  {
+    AcquireSRWLockExclusive(&flags->lock);
+    flags->bits &= ~bits;
+    done = true;
+    ReleaseSRWLockExclusive(&flags->lock);
+  }
+
+  return done;
+}
+
+uint32_t rtosal_win32_event_flags_get(rtosal_win32_event_flags_t *flags)
+{
+  uint32_t bits = 0U;
+
+  if (has_magic(flags, RTOSAL_WIN32_MAGIC_EVENT_FLAGS))
+  {
+    AcquireSRWLockExclusive(&flags->lock);
+    bits = flags->bits;
+    ReleaseSRWLockExclusive(&flags->lock);
+  }
+
+  return bits;
+}
+
+bool rtosal_win32_event_flags_wait(rtosal_win32_event_flags_t *flags, uint32_t bits,
+                                   uint32_t mode, uint32_t ms, uint32_t *got)
+{
+  uint32_t taken = 0U;
+  bool ok = false;
+
+  if (flags_args_valid(bits, mode) && has_magic(flags, RTOSAL_WIN32_MAGIC_EVENT_FLAGS))
+  {
+    AcquireSRWLockExclusive(&flags->lock);
+    ok = flags_take(&flags->cond, &flags->lock, &flags->bits, &flags->waiters, bits, mode, ms,
+                    &taken);
+    ReleaseSRWLockExclusive(&flags->lock);
+  }
+  if (got != NULL)
+  {
+    *got = taken;
+  }
+
+  return ok;
+}
+
+/* ------------------------------------------------------------------------------------- */
+/*  Thread flags: in the thread's record, under its own SRW lock                          */
+/* ------------------------------------------------------------------------------------- */
+
+bool rtosal_win32_thread_flags_set(rtosal_win32_thread_t *thread, uint32_t bits)
+{
+  bool done = false;
+
+  if ((thread != NULL) && (bits != 0U))
+  {
+    AcquireSRWLockExclusive(&thread->flags_lock);
+    thread->flags |= bits;
+    if (thread->flag_waiters > 0U)
+    {
+      WakeConditionVariable(&thread->flags_cond); /* only the thread itself waits */
+    }
+    done = true;
+    ReleaseSRWLockExclusive(&thread->flags_lock);
+  }
+
+  return done;
+}
+
+bool rtosal_win32_thread_flags_wait(uint32_t bits, uint32_t mode, uint32_t ms, uint32_t *got)
+{
+  rtosal_win32_thread_t *self = NULL;
+  uint32_t taken = 0U;
+  bool ok = false;
+
+  if (flags_args_valid(bits, mode))
+  {
+    self = rtosal_win32_thread_self();
+  }
+  if (self != NULL)
+  {
+    AcquireSRWLockExclusive(&self->flags_lock);
+    ok = flags_take(&self->flags_cond, &self->flags_lock, &self->flags, &self->flag_waiters,
+                    bits, mode, ms, &taken);
+    ReleaseSRWLockExclusive(&self->flags_lock);
+  }
+  if (got != NULL)
+  {
+    *got = taken;
+  }
+
+  return ok;
+}
+
+bool rtosal_win32_thread_flags_clear(uint32_t bits)
+{
+  rtosal_win32_thread_t *self = (bits != 0U) ? rtosal_win32_thread_self() : NULL;
+  bool done = false;
+
+  if (self != NULL)
+  {
+    AcquireSRWLockExclusive(&self->flags_lock);
+    self->flags &= ~bits;
+    done = true;
+    ReleaseSRWLockExclusive(&self->flags_lock);
+  }
+
+  return done;
+}
+
+uint32_t rtosal_win32_thread_flags_get(void)
+{
+  rtosal_win32_thread_t *self = rtosal_win32_thread_self();
+  uint32_t flags = 0U;
+
+  if (self != NULL)
+  {
+    AcquireSRWLockExclusive(&self->flags_lock);
+    flags = self->flags;
+    ReleaseSRWLockExclusive(&self->flags_lock);
+  }
+
+  return flags;
+}
+
+/* ------------------------------------------------------------------------------------- */
+/*  Timers: a thread per timer, waiting for its deadline on a condition variable          */
+/* ------------------------------------------------------------------------------------- */
+
+/* True when the caller is the timer's own thread (its callback). */
+static bool timer_is_own_thread(const rtosal_win32_timer_t *timer)
+{
+  return GetThreadId(timer->thread) == GetCurrentThreadId();
+}
+
+/* With the lock held, the deadline due: one call of fn, the lock released around it. A
+ * one-shot is stopped first; a periodic timer's deadline moves one period on afterwards,
+ * unless a start, stop or set_period came meanwhile (the generation changed). */
+static void timer_call(rtosal_win32_timer_t *timer)
+{
+  const uint32_t generation = timer->generation;
+
+  if (!timer->periodic)
+  {
+    timer->state = RTOSAL_WIN32_TIMER_STOPPED;
+  }
+  timer->in_callback = true;
+  ReleaseSRWLockExclusive(&timer->lock);
+  timer->fn(timer->arg); /* fn and arg never change after create */
+  AcquireSRWLockExclusive(&timer->lock);
+  timer->in_callback = false;
+  if (timer->periodic && (timer->generation == generation))
+  {
+    timer->next_deadline += timer->period; /* a late call catches up */
+  }
+  WakeAllConditionVariable(&timer->cond); /* stop() may wait for this call */
+}
+
+/* With the lock held: wait until the deadline while running, else until a change. False on
+ * an error (the timer's thread then ends). */
+static bool timer_sleep(rtosal_win32_timer_t *timer)
+{
+  DWORD wait_ms = INFINITE;
+  bool ok = true;
+
+  if (timer->state == RTOSAL_WIN32_TIMER_RUNNING)
+  {
+    const uint64_t now = rtosal_win32_time_ms64();
+    const uint64_t left = (timer->next_deadline > now) ? (timer->next_deadline - now) : 0U;
+
+    wait_ms = (left < (uint64_t)INFINITE) ? (DWORD)left : (INFINITE - 1U);
+  }
+  if ((SleepConditionVariableSRW(&timer->cond, &timer->lock, wait_ms, 0UL) == FALSE) &&
+      (GetLastError() != ERROR_TIMEOUT))
+  {
+    ok = false;
+  }
+
+  return ok;
+}
+
+/* The timer's thread: calls fn at each deadline while running, until deleted. */
+static unsigned __stdcall timer_main(void *arg)
+{
+  rtosal_win32_timer_t *timer = (rtosal_win32_timer_t *)arg;
+  bool alive = true;
+
+  AcquireSRWLockExclusive(&timer->lock);
+  while (alive && (timer->state != RTOSAL_WIN32_TIMER_DELETED))
+  {
+    if ((timer->state == RTOSAL_WIN32_TIMER_RUNNING) &&
+        (rtosal_win32_time_ms64() >= timer->next_deadline))
+    {
+      timer_call(timer);
+    }
+    else
+    {
+      alive = timer_sleep(timer);
+    }
+  }
+  ReleaseSRWLockExclusive(&timer->lock);
+
+  return 0U;
+}
+
+rtosal_win32_timer_t *rtosal_win32_timer_create_static(rtosal_win32_timer_t *storage,
+                                                       rtosal_timer_fn_t fn, void *arg,
+                                                       uint32_t period_ms, bool periodic)
+{
+  rtosal_win32_timer_t *timer = NULL;
+
+  if ((storage != NULL) && (fn != NULL) && (period_ms > 0U))
+  {
+    uintptr_t handle;
+
+    (void)memset(storage, 0, sizeof(*storage));
+    InitializeSRWLock(&storage->lock);
+    InitializeConditionVariable(&storage->cond);
+    storage->fn = fn;
+    storage->arg = arg;
+    storage->period = period_ms;
+    storage->periodic = periodic;
+    storage->state = RTOSAL_WIN32_TIMER_STOPPED;
+    storage->magic = RTOSAL_WIN32_MAGIC_TIMER;
+    handle = _beginthreadex(NULL, 0U, timer_main, storage, 0U, NULL);
+    if (handle != 0U)
+    {
+      storage->thread = (HANDLE)handle;
+      timer = storage;
+    }
+    else
+    {
+      storage->magic = 0U;
+    }
+  }
+
+  return timer;
+}
+
+bool rtosal_win32_timer_delete_static(rtosal_win32_timer_t *timer)
+{
+  bool done = false;
+
+  if (has_magic(timer, RTOSAL_WIN32_MAGIC_TIMER))
+  {
+    bool go;
+
+    AcquireSRWLockExclusive(&timer->lock);
+    go = (timer->waiters == 0U) && !timer_is_own_thread(timer);
+    if (go)
+    {
+      timer->magic = 0U; /* later calls fail the check */
+      timer->state = RTOSAL_WIN32_TIMER_DELETED;
+      timer->generation++;
+      WakeAllConditionVariable(&timer->cond); /* before the lock is released */
+    }
+    ReleaseSRWLockExclusive(&timer->lock);
+    /* The thread ends after a call in flight; then nothing uses the timer. */
+    if (go && (WaitForSingleObject(timer->thread, INFINITE) == WAIT_OBJECT_0))
+    {
+      done = (CloseHandle(timer->thread) != FALSE);
+    }
+  }
+
+  return done;
+}
+
+rtosal_win32_timer_t *rtosal_win32_timer_create_heap(rtosal_timer_fn_t fn, void *arg,
+                                                     uint32_t period_ms, bool periodic)
+{
+  rtosal_win32_timer_t *timer = NULL;
+
+  if ((fn != NULL) && (period_ms > 0U))
+  {
+    rtosal_win32_timer_t *memory = (rtosal_win32_timer_t *)malloc(sizeof(rtosal_win32_timer_t));
+
+    timer = rtosal_win32_timer_create_static(memory, fn, arg, period_ms, periodic);
+    if ((timer == NULL) && (memory != NULL))
+    {
+      free(memory);
+    }
+  }
+
+  return timer;
+}
+
+bool rtosal_win32_timer_delete_heap(rtosal_win32_timer_t *timer)
+{
+  bool done = rtosal_win32_timer_delete_static(timer);
+
+  if (done)
+  {
+    free(timer);
+  }
+
+  return done;
+}
+
+bool rtosal_win32_timer_start(rtosal_win32_timer_t *timer)
+{
+  bool done = false;
+
+  if (has_magic(timer, RTOSAL_WIN32_MAGIC_TIMER))
+  {
+    AcquireSRWLockExclusive(&timer->lock);
+    if (timer->state != RTOSAL_WIN32_TIMER_DELETED)
+    {
+      timer->next_deadline = rtosal_win32_time_ms64() + timer->period;
+      timer->state = RTOSAL_WIN32_TIMER_RUNNING;
+      timer->generation++;
+      WakeAllConditionVariable(&timer->cond); /* before the lock is released */
+      done = true;
+    }
+    ReleaseSRWLockExclusive(&timer->lock);
+  }
+
+  return done;
+}
+
+bool rtosal_win32_timer_stop(rtosal_win32_timer_t *timer)
+{
+  bool done = false;
+
+  if (has_magic(timer, RTOSAL_WIN32_MAGIC_TIMER))
+  {
+    AcquireSRWLockExclusive(&timer->lock);
+    if (timer->state != RTOSAL_WIN32_TIMER_DELETED)
+    {
+      bool ok = true;
+
+      timer->state = RTOSAL_WIN32_TIMER_STOPPED;
+      timer->generation++;
+      WakeAllConditionVariable(&timer->cond); /* before the lock is released */
+      /* A call in flight ends before stop returns (a one-shot's state already reads
+       * stopped then); its own callback can't wait for itself. */
+      if (!timer_is_own_thread(timer))
+      {
+        timer->waiters++;
+        while (timer->in_callback && ok)
+        {
+          ok = (SleepConditionVariableSRW(&timer->cond, &timer->lock, INFINITE, 0UL) != FALSE);
+        }
+        timer->waiters--;
+      }
+      done = ok;
+    }
+    ReleaseSRWLockExclusive(&timer->lock);
+  }
+
+  return done;
+}
+
+bool rtosal_win32_timer_set_period(rtosal_win32_timer_t *timer, uint32_t period_ms)
+{
+  bool done = false;
+
+  if ((period_ms > 0U) && has_magic(timer, RTOSAL_WIN32_MAGIC_TIMER))
+  {
+    AcquireSRWLockExclusive(&timer->lock);
+    if (timer->state != RTOSAL_WIN32_TIMER_DELETED)
+    {
+      timer->period = period_ms;
+      if (timer->state == RTOSAL_WIN32_TIMER_RUNNING)
+      {
+        timer->next_deadline = rtosal_win32_time_ms64() + period_ms; /* restarts */
+        timer->generation++;
+        WakeAllConditionVariable(&timer->cond); /* before the lock is released */
+      }
+      done = true;
+    }
+    ReleaseSRWLockExclusive(&timer->lock);
+  }
+
+  return done;
+}
+
+bool rtosal_win32_timer_is_active(rtosal_win32_timer_t *timer)
+{
+  bool active = false;
+
+  if (has_magic(timer, RTOSAL_WIN32_MAGIC_TIMER))
+  {
+    AcquireSRWLockExclusive(&timer->lock);
+    active = (timer->state == RTOSAL_WIN32_TIMER_RUNNING);
+    ReleaseSRWLockExclusive(&timer->lock);
+  }
+
+  return active;
+}
+
+/* ------------------------------------------------------------------------------------- */
+/*  Memory pools: a free list through the free blocks                                     */
+/* ------------------------------------------------------------------------------------- */
+
+static bool pool_has_block(const void *object)
+{
+  return ((const rtosal_win32_pool_t *)object)->free_count > 0U;
+}
+
+/* A block's next free block, kept in its first bytes (memcpy(): any type may have been
+ * there). */
+static void *pool_next(const void *block)
+{
+  void *next = NULL;
+
+  (void)memcpy(&next, block, sizeof(next));
+  return next;
+}
+
+static void pool_set_next(void *block, void *next)
+{
+  (void)memcpy(block, &next, sizeof(next));
+}
+
+/* The stride for @p block_size and the pool's bytes for @p count blocks; false for 0 or
+ * more than UINT32_MAX bytes. */
+static bool pool_sizes(uint32_t block_size, uint32_t count, uint64_t *stride, uint64_t *bytes)
+{
+  bool fit = false;
+
+  if ((block_size > 0U) && (count > 0U))
+  {
+    *stride = RTOSAL_WIN32_POOL_STRIDE(block_size);
+    *bytes = *stride * count; /* at most 2^32 * (2^32 - 1): no overflow */
+    fit = (*bytes <= (uint64_t)UINT32_MAX);
+  }
+
+  return fit;
+}
+
+rtosal_win32_pool_t *rtosal_win32_pool_create_static(rtosal_win32_pool_t *storage,
+                                                     rtosal_win32_pool_word_t *buffer,
+                                                     uint32_t buffer_words, uint32_t block_size,
+                                                     uint32_t count)
+{
+  rtosal_win32_pool_t *pool = NULL;
+  uint64_t stride = 0U;
+  uint64_t bytes = 0U;
+
+  if ((storage != NULL) && (buffer != NULL) &&
+      (((uintptr_t)buffer % RTOSAL_WIN32_POOL_ALIGN) == 0U) &&
+      pool_sizes(block_size, count, &stride, &bytes) &&
+      (((uint64_t)buffer_words * sizeof(rtosal_win32_pool_word_t)) >= bytes))
+  {
+    unsigned char *base = (unsigned char *)buffer;
+    uint32_t i;
+
+    (void)memset(storage, 0, sizeof(*storage));
+    InitializeSRWLock(&storage->lock);
+    InitializeConditionVariable(&storage->cond);
+    for (i = 0U; i < count; i++)
+    {
+      void *next = ((i + 1U) < count) ? (void *)&base[(size_t)stride * (i + 1U)] : NULL;
+
+      pool_set_next(&base[(size_t)stride * i], next);
+    }
+    storage->free_list = base;
+    storage->buffer = base;
+    storage->block_size = (uint32_t)stride;
+    storage->count = count;
+    storage->free_count = count;
+    storage->magic = RTOSAL_WIN32_MAGIC_POOL;
+    pool = storage;
+  }
+
+  return pool;
+}
+
+bool rtosal_win32_pool_delete_static(rtosal_win32_pool_t *pool)
+{
+  bool done = false;
+
+  if (has_magic(pool, RTOSAL_WIN32_MAGIC_POOL))
+  {
+    AcquireSRWLockExclusive(&pool->lock);
+    if (pool->waiters == 0U) /* blocks still out are allowed: they become invalid */
+    {
+      pool->magic = 0U;
+      done = true;
+    }
+    ReleaseSRWLockExclusive(&pool->lock);
+  }
+
+  return done;
+}
+
+rtosal_win32_pool_t *rtosal_win32_pool_create_heap(uint32_t block_size, uint32_t count)
+{
+  rtosal_win32_pool_t *pool = NULL;
+  uint64_t stride = 0U;
+  uint64_t bytes = 0U;
+
+  if (pool_sizes(block_size, count, &stride, &bytes))
+  {
+    /* One block: the control block, rounded up to the alignment, then the buffer; malloc()
+     * aligns for any type, so the buffer is aligned too. */
+    const uint64_t head = ((sizeof(rtosal_win32_pool_t) + RTOSAL_WIN32_POOL_ALIGN - 1U) /
+                           RTOSAL_WIN32_POOL_ALIGN) * RTOSAL_WIN32_POOL_ALIGN;
+    const uint32_t words = RTOSAL_WIN32_POOL_WORDS(block_size, count);
+    const uint64_t total = head + ((uint64_t)words * sizeof(rtosal_win32_pool_word_t));
+
+    if ((total <= (uint64_t)UINT32_MAX) && (total <= (uint64_t)SIZE_MAX))
+    {
+      unsigned char *memory = (unsigned char *)malloc((size_t)total);
+
+      if (memory != NULL)
+      {
+        pool = rtosal_win32_pool_create_static(
+            (rtosal_win32_pool_t *)(void *)memory,
+            (rtosal_win32_pool_word_t *)(void *)&memory[(size_t)head], words, block_size,
+            count);
+        if (pool == NULL)
+        {
+          free(memory);
+        }
+      }
+    }
+  }
+
+  return pool;
+}
+
+bool rtosal_win32_pool_delete_heap(rtosal_win32_pool_t *pool)
+{
+  bool done = rtosal_win32_pool_delete_static(pool);
+
+  if (done)
+  {
+    free(pool);
+  }
+
+  return done;
+}
+
+void *rtosal_win32_pool_alloc(rtosal_win32_pool_t *pool, uint32_t ms)
+{
+  void *block = NULL;
+
+  if (has_magic(pool, RTOSAL_WIN32_MAGIC_POOL))
+  {
+    AcquireSRWLockExclusive(&pool->lock);
+    if (wait_until(&pool->cond, &pool->lock, &pool->waiters, ms, pool_has_block, pool))
+    {
+      block = pool->free_list;
+      pool->free_list = pool_next(block);
+      pool->free_count--;
+    }
+    ReleaseSRWLockExclusive(&pool->lock);
+  }
+
+  return block;
+}
+
+bool rtosal_win32_pool_free(rtosal_win32_pool_t *pool, void *block)
+{
+  bool done = false;
+
+  if ((block != NULL) && has_magic(pool, RTOSAL_WIN32_MAGIC_POOL))
+  {
+    /* Inside the buffer, on a block's start: compared as integers, since a foreign pointer
+     * may point into another object. */
+    const uintptr_t at = (uintptr_t)block;
+    uintptr_t base;
+    uint64_t offset;
+
+    AcquireSRWLockExclusive(&pool->lock);
+    base = (uintptr_t)pool->buffer;
+    offset = (uint64_t)(at - base);
+    if ((at >= base) && (offset < ((uint64_t)pool->block_size * pool->count)) &&
+        ((offset % pool->block_size) == 0U) && (pool->free_count < pool->count))
+    {
+      pool_set_next(block, pool->free_list);
+      pool->free_list = block;
+      pool->free_count++;
+      if (pool->waiters > 0U)
+      {
+        WakeConditionVariable(&pool->cond); /* before the lock is released */
+      }
+      done = true;
+    }
+    ReleaseSRWLockExclusive(&pool->lock);
+  }
+
+  return done;
+}
+
+uint32_t rtosal_win32_pool_available(rtosal_win32_pool_t *pool)
+{
+  uint32_t available = 0U;
+
+  if (has_magic(pool, RTOSAL_WIN32_MAGIC_POOL))
+  {
+    AcquireSRWLockExclusive(&pool->lock);
+    available = pool->free_count;
+    ReleaseSRWLockExclusive(&pool->lock);
+  }
+
+  return available;
 }

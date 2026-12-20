@@ -47,7 +47,7 @@ given one must be handed it from a running task, once the scheduler or kernel ru
 `ms` follows the rules for every call that waits: `RTOSAL_NO_WAIT` (0) tries once,
 `RTOSAL_WAIT_FOREVER` waits until the mutex is held, and any other value is rounded up to
 ticks, at least one. What "forever" is on each RTOS, and how long finite waits behave, is in
-[QUEUES.md](QUEUES.md#timeouts); it is the same for mutexes. Two points matter most here:
+[TIME.md](TIME.md#timeouts); it is the same for mutexes. Two points matter most here:
 
 - **CMSIS-RTOS2:** on RTX and CMSIS-FreeRTOS, suspending or resuming a thread that waits for
   a mutex ends its wait early. A forever wait (the lock hook too) then waits again while the
@@ -177,17 +177,18 @@ the recursive types are the same structure.
 
 - **Only a mutex made by the helpers works**: `rtosal_pthread_mutex_create_static()` /
   `rtosal_pthread_mutex_create_heap()`, `rtosal_win32_mutex_create_static()` /
-  `rtosal_win32_mutex_create_heap()`, or the recursive helpers. Since 0.3.0 the lock no
-  longer takes a raw `pthread_mutex_t` or `SRWLOCK`, and the compiler can't catch it,
-  because the hook takes `void *`. Even `rtosal_win32_mutex_t m = SRWLOCK_INIT;` still
-  compiles, but it isn't a working lock.
+  `rtosal_win32_mutex_create_heap()`, or the recursive helpers. The lock doesn't take a raw
+  `pthread_mutex_t` or `SRWLOCK`, and the compiler can't catch one, because the hook takes
+  `void *`. Even `rtosal_win32_mutex_t m = SRWLOCK_INIT;` compiles, but it isn't a working
+  lock.
 - **A safety net, not a guarantee:** each call first reads the object's first 4 bytes and
   returns `false` unless they hold the mutex's own value, which the helpers set and the
   deletes clear. So a raw `pthread_mutex_t` or `SRWLOCK`, or a mutex already ended by
   `_delete_static`, is refused in practice, instead of being read past its end. Not by
   guarantee: those bytes could hold any value. And only while the memory still exists:
-  using a mutex after `_delete_heap` is a use-after-free. The semaphore and the queue have
-  values of their own, so neither passes as a mutex.
+  using a mutex after `_delete_heap` is a use-after-free. The semaphore, the queue, event
+  flags, the timer and the pool have values of their own, so none of them passes as a
+  mutex.
 - **A second lock by the owner of a plain mutex returns `false` at once** (no deadlock). A
   recursive mutex counts it instead, up to `UINT32_MAX` locks, each needing its own unlock.
 - **An unlock by a thread that doesn't hold the mutex returns `false`.**
@@ -198,6 +199,4 @@ the recursive types are the same structure.
   that id.
 - **Timed waits:** on POSIX threads against `CLOCK_MONOTONIC` (macOS: `CLOCK_REALTIME`), on
   Win32 against `GetTickCount64()`, whose ticks are about 15.6 ms
-  ([QUEUES.md](QUEUES.md#timeouts)).
-- **Changed in 0.3.0 on Win32:** a second lock by the owner used to deadlock, an unlock by
-  another thread used to be undefined, and a delete of a held mutex used to return `true`.
+  ([TIME.md](TIME.md#timeouts)).
