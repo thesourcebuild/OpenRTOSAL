@@ -3,6 +3,8 @@
 #   cmake --build build/freertos_posix && build/freertos_posix/rtosal_freertos_posix
 # The kernel is FreeRTOS-Kernel V11 or later (Raspberry Pi's fork works too: OpenWiFiLink's
 # lib/FreeRTOS-Kernel). Not part of the default ctest, since it needs the kernel.
+# A second build adds -DCMAKE_C_FLAGS=-DINCLUDE_xSemaphoreGetMutexHolder=1 (in another build
+# folder): then the unlock checks the mutex's holder, and the test checks that too.
 cmake_minimum_required(VERSION 3.20)
 project(rtosal_freertos_posix C)
 

@@ -1,5 +1,6 @@
 # OpenRTOSAL's Zephyr adapter on native_sim: west build -b native_sim/native/64 <this folder>
-# (README.md, Tests).
+# (README.md, Tests); the variants add -- -DEXTRA_CONF_FILE=heap_off.conf, no_mem_pool.conf
+# or no_custom_data.conf.
 cmake_minimum_required(VERSION 3.20.0)
 find_package(Zephyr REQUIRED HINTS $ENV{ZEPHYR_BASE})
 project(rtosal_zephyr_test C)
@@ -12,5 +13,6 @@ target_include_directories(app SYSTEM PRIVATE ${ZEPHYR_BASE}/include
                                               ${CMAKE_BINARY_DIR}/zephyr/include/generated)
 # The full warning set, as errors, on OpenRTOSAL's adapter.
 set_source_files_properties(${RTOSAL_DIR}/src/rtosal_zephyr.c PROPERTIES COMPILE_OPTIONS
-  "-Wall;-Wextra;-Wpedantic;-Wshadow;-Wconversion;-Wundef;-Wstrict-prototypes;-Wmissing-prototypes;-Werror")
+  "-Wall;-Wextra;-Wpedantic;-Wshadow;-Wconversion;-Wundef;-Wstrict-prototypes;\
+-Wmissing-prototypes;-Werror")
 target_compile_options(app PRIVATE -Wall -Wextra -Werror)
