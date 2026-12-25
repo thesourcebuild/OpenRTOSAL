@@ -5,6 +5,7 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include <limits.h>
 #include <process.h> /* _beginthreadex() */
 #include <stdlib.h>
 #include <string.h>
@@ -46,12 +47,33 @@ static bool has_magic(const void *object, uint32_t magic)
   return match;
 }
 
+/* Microseconds on the performance counter: the clock of rtosal_win32_time_ms64(), which is
+ * this / 1000. 0 if it can't be read (from Windows XP on it always can). */
+static uint64_t qpc_us(void)
+{
+  LARGE_INTEGER counter;
+  LARGE_INTEGER frequency;
+  uint64_t us = 0U;
+
+  if ((QueryPerformanceFrequency(&frequency) != FALSE) &&
+      (QueryPerformanceCounter(&counter) != FALSE) && (frequency.QuadPart > 0))
+  {
+    const uint64_t c = (uint64_t)counter.QuadPart;
+    const uint64_t f = (uint64_t)frequency.QuadPart;
+
+    us = ((c / f) * 1000000U) + (((c % f) * 1000000U) / f); /* c * 10^6 could overflow */
+  }
+
+  return us;
+}
+
 /* With @p lock held: true once ready(object) holds, waiting on @p cond up to @p ms for it
  * (RTOSAL_NO_WAIT: not at all; RTOSAL_WAIT_FOREVER: no deadline). A wake-up that finds it
- * still not ready (spurious, or taken by another thread) waits for the rest of the time,
- * against GetTickCount64(). Once the deadline has passed it is checked once more, since a
- * waiter that timed out may have taken the wake meant for it; any other error gives false.
- * *waiters counts the threads in here, for the delete checks. */
+ * still not ready (spurious, taken by another thread, or a wait Windows ended a little
+ * early) waits for the rest of the time, against the performance counter in microseconds,
+ * so the wait never ends before its time. Once the deadline has passed it is checked once
+ * more, since a waiter that timed out may have taken the wake meant for it; any other error
+ * gives false. *waiters counts the threads in here, for the delete checks. */
 static bool wait_until(PCONDITION_VARIABLE cond, PSRWLOCK lock, uint32_t *waiters,
                        uint32_t ms, rtosal_win32_ready_fn ready, const void *object)
 {
@@ -59,9 +81,13 @@ static bool wait_until(PCONDITION_VARIABLE cond, PSRWLOCK lock, uint32_t *waiter
 
   if (!ok && (ms != RTOSAL_NO_WAIT))
   {
-    ULONGLONG deadline = GetTickCount64() + (ULONGLONG)ms;
+    uint64_t deadline = 0U;
     bool waiting = true;
 
+    if (ms != RTOSAL_WAIT_FOREVER)
+    {
+      deadline = qpc_us() + ((uint64_t)ms * 1000U);
+    }
     *waiters += 1U;
     while (!ok && waiting)
     {
@@ -69,9 +95,10 @@ static bool wait_until(PCONDITION_VARIABLE cond, PSRWLOCK lock, uint32_t *waiter
 
       if (ms != RTOSAL_WAIT_FOREVER)
       {
-        ULONGLONG now = GetTickCount64();
+        const uint64_t now = qpc_us();
 
-        wait_ms = (now < deadline) ? (DWORD)(deadline - now) : 0U; /* below INFINITE */
+        /* The time left in whole milliseconds, rounded up: at most ms, so below INFINITE. */
+        wait_ms = (now < deadline) ? (DWORD)(((deadline - now) + 999U) / 1000U) : 0U;
       }
       if (wait_ms == 0U)
       {
@@ -786,31 +813,59 @@ static bool thread_is_caller(const rtosal_win32_thread_t *thread)
   return GetThreadId(thread->thread) == GetCurrentThreadId();
 }
 
-/* A thread created suspended: priority set, then resumed. NULL, with the thread gone, if
- * either fails. */
-static bool thread_begin(rtosal_win32_thread_t *thread, uint32_t stack_bytes, int priority)
+/* The stack size for _beginthreadex(), passed as a reservation
+ * (STACK_SIZE_PARAM_IS_A_RESERVATION): Windows commits pages only as the stack grows into
+ * them. Never less than the program's default reserve (its PE header's SizeOfStackReserve):
+ * as a commit size, which it was before, a small @p stack_bytes left the stack that room to
+ * grow, and as a reservation alone it would be the whole stack. 0 stays 0, the default. */
+static unsigned stack_reserve(uint32_t stack_bytes)
+{
+  uint64_t reserve = stack_bytes;
+  const IMAGE_DOS_HEADER *dos = (const IMAGE_DOS_HEADER *)(const void *)GetModuleHandleW(NULL);
+
+  if ((stack_bytes != 0U) && (dos != NULL) && (dos->e_magic == IMAGE_DOS_SIGNATURE))
+  {
+    const IMAGE_NT_HEADERS *nt =
+        (const IMAGE_NT_HEADERS *)(const void *)((const BYTE *)dos + dos->e_lfanew);
+
+    if ((nt->Signature == IMAGE_NT_SIGNATURE) &&
+        ((uint64_t)nt->OptionalHeader.SizeOfStackReserve > reserve))
+    {
+      reserve = (uint64_t)nt->OptionalHeader.SizeOfStackReserve;
+    }
+  }
+
+  return (reserve < (uint64_t)UINT_MAX) ? (unsigned)reserve : UINT_MAX;
+}
+
+/* A thread running fn(param), created suspended with its stack reserved (stack_reserve()),
+ * its priority set, then resumed. *handle is stored before the resume (thread_is_caller() in
+ * a record's thread reads it). False, with the thread gone, if either fails: *cancel is set
+ * first, so the thread returns at once and param is the caller's again. */
+static bool thread_begin(unsigned(__stdcall *fn)(void *), void *param, volatile LONG *cancel,
+                         HANDLE *handle, uint32_t stack_bytes, int priority)
 {
   bool started = false;
-  uintptr_t handle = _beginthreadex(NULL, (unsigned)stack_bytes, thread_start, thread,
-                                    CREATE_SUSPENDED, NULL);
+  uintptr_t made = _beginthreadex(NULL, stack_reserve(stack_bytes), fn, param,
+                                  (unsigned)(CREATE_SUSPENDED | STACK_SIZE_PARAM_IS_A_RESERVATION),
+                                  NULL);
 
-  if (handle != 0U)
+  if (made != 0U)
   {
-    thread->thread = (HANDLE)handle;
-    if ((SetThreadPriority(thread->thread, priority) != FALSE) &&
-        (ResumeThread(thread->thread) != (DWORD)-1))
+    *handle = (HANDLE)made;
+    if ((SetThreadPriority(*handle, priority) != FALSE) && (ResumeThread(*handle) != (DWORD)-1))
     {
       started = true;
     }
     else
     {
       /* Let it run only to return at once, then end it. */
-      (void)InterlockedExchange(&thread->cancel, 1);
-      if (ResumeThread(thread->thread) != (DWORD)-1)
+      (void)InterlockedExchange(cancel, 1);
+      if (ResumeThread(*handle) != (DWORD)-1)
       {
-        (void)WaitForSingleObject(thread->thread, INFINITE);
+        (void)WaitForSingleObject(*handle, INFINITE);
       }
-      (void)CloseHandle(thread->thread);
+      (void)CloseHandle(*handle);
     }
   }
 
@@ -839,7 +894,8 @@ rtosal_win32_thread_t *rtosal_win32_thread_create_heap(uint32_t stack_bytes,
       InitializeConditionVariable(&memory->flags_cond);
       memory->flags = 0U;
       memory->flag_waiters = 0U;
-      if (thread_begin(memory, stack_bytes, priority))
+      if (thread_begin(thread_start, memory, &memory->cancel, &memory->thread, stack_bytes,
+                       priority))
       {
         thread = memory;
       }
@@ -922,26 +978,121 @@ bool rtosal_win32_thread_resume(rtosal_win32_thread_t *thread)
   return (thread != NULL) && (ResumeThread(thread->thread) != (DWORD)-1);
 }
 
+/* What a thread nobody joins starts with: its entry and argument, and the cancel mark of a
+ * failed create, in a small block from malloc() that the thread frees before the entry. */
+typedef struct
+{
+  rtosal_thread_fn_t entry;
+  void *arg;
+  volatile LONG cancel;
+} rtosal_win32_detached_t;
+
+static unsigned __stdcall detached_start(void *arg)
+{
+  rtosal_win32_detached_t *start = (rtosal_win32_detached_t *)arg;
+  rtosal_thread_fn_t entry;
+  void *entry_arg;
+
+  /* Cancelled: the creator still owns the block, and frees it. */
+  if (InterlockedCompareExchange(&start->cancel, 0, 0) == 0)
+  {
+    entry = start->entry;
+    entry_arg = start->arg;
+    free(start);
+    entry(entry_arg);
+  }
+
+  return 0U;
+}
+
+bool rtosal_win32_thread_create_detached(uint32_t stack_bytes, rtosal_thread_fn_t entry,
+                                         void *arg, int priority, const char *name)
+{
+  rtosal_win32_detached_t *start;
+  HANDLE handle = NULL;
+  bool started = false;
+
+  (void)name; /* Win32 keeps no name here */
+  if ((entry != NULL) && priority_valid(priority))
+  {
+    start = (rtosal_win32_detached_t *)malloc(sizeof(*start));
+    if (start != NULL)
+    {
+      start->entry = entry;
+      start->arg = arg;
+      start->cancel = 0;
+      started = thread_begin(detached_start, start, &start->cancel, &handle, stack_bytes,
+                             priority);
+      if (started)
+      {
+        (void)CloseHandle(handle); /* it runs on; Windows ends it when it returns */
+      }
+      else
+      {
+        free(start); /* no thread ran the entry, nor will */
+      }
+    }
+  }
+
+  return started;
+}
+
+/* ------------------------------------------------------------------------------------- */
+/*  calloc, free and sleep                                                                */
+/* ------------------------------------------------------------------------------------- */
+
+void *rtosal_win32_calloc(uint32_t count, uint32_t size)
+{
+  uint64_t bytes = (uint64_t)count * (uint64_t)size; /* at most (2^32 - 1)^2: no overflow */
+  void *p = NULL;
+
+  /* Above 32 bits (or size_t) is refused here: the system's allocator never sees it. */
+  if ((bytes != 0U) && (bytes <= (uint64_t)UINT32_MAX) && ((uint64_t)(size_t)bytes == bytes))
+  {
+    p = calloc((size_t)count, (size_t)size);
+  }
+
+  return p;
+}
+
+void rtosal_win32_free(void *p)
+{
+  free(p); /* free(NULL) does nothing */
+}
+
+void rtosal_win32_sleep_ms(uint32_t ms)
+{
+  uint64_t deadline;
+  uint64_t now;
+
+  if (ms == RTOSAL_WAIT_FOREVER)
+  {
+    Sleep(INFINITE);
+  }
+  else if (ms != 0U)
+  {
+    /* Sleep() may end a little before its time: sleep again for what is left, on the
+     * performance counter, as the waits do. */
+    deadline = qpc_us() + ((uint64_t)ms * 1000U);
+    for (now = qpc_us(); now < deadline; now = qpc_us())
+    {
+      Sleep((DWORD)(((deadline - now) + 999U) / 1000U));
+    }
+  }
+  else
+  {
+    /* 0: no wait at all */
+  }
+}
+
 /* ------------------------------------------------------------------------------------- */
 /*  Time                                                                                  */
 /* ------------------------------------------------------------------------------------- */
 
 uint64_t rtosal_win32_time_ms64(void)
 {
-  LARGE_INTEGER counter;
-  LARGE_INTEGER frequency;
-  uint64_t ms = 0U;
-
-  if ((QueryPerformanceFrequency(&frequency) != FALSE) &&
-      (QueryPerformanceCounter(&counter) != FALSE) && (frequency.QuadPart > 0))
-  {
-    const uint64_t c = (uint64_t)counter.QuadPart;
-    const uint64_t f = (uint64_t)frequency.QuadPart;
-
-    ms = ((c / f) * 1000U) + (((c % f) * 1000U) / f); /* c * 1000 could overflow */
-  }
-
-  return ms;
+  /* The same as (c / f) * 1000 + ((c % f) * 1000) / f: the waits' clock, in milliseconds. */
+  return qpc_us() / 1000U;
 }
 
 uint32_t rtosal_win32_time_ms(void)

@@ -1,8 +1,8 @@
 /**
  * @file rtosal_freertos.h
- * @brief OpenRTOSAL on FreeRTOS V10.4.0 or later: the lock, wake and wait hooks; mutexes
- *        (timed, recursive), semaphores, queues, threads, time, event flags, thread flags,
- *        software timers and memory pools.
+ * @brief OpenRTOSAL on FreeRTOS V10.4.0 or later: the lock, wake and wait hooks; mutexes,
+ *        semaphores, queues, threads (also detached), time, sleep, event and thread flags,
+ *        software timers, memory pools, calloc and free, and the scheduler's start.
  *
  * Build: CMake links rtosal_freertos; ESP-IDF adds this repository's folder as the component
  * OpenRTOSAL (REQUIRES OpenRTOSAL); elsewhere add rtosal_freertos.c and src/ to the build.
@@ -43,6 +43,12 @@
 #error "OpenRTOSAL's FreeRTOS adapter needs FreeRTOS V10.4.0 or later (indexed task notifications)"
 #elif (RTOSAL_FREERTOS_NOTIFY_INDEX) >= (configTASK_NOTIFICATION_ARRAY_ENTRIES)
 #error "RTOSAL_FREERTOS_NOTIFY_INDEX must be below configTASK_NOTIFICATION_ARRAY_ENTRIES"
+#endif
+
+/* The wake and thread flags are task notifications: without them the link would fail on
+ * FreeRTOS's notify functions, without naming the cause. */
+#if defined(configUSE_TASK_NOTIFICATIONS) && (configUSE_TASK_NOTIFICATIONS != 1)
+#error "OpenRTOSAL's FreeRTOS adapter needs configUSE_TASK_NOTIFICATIONS 1 (FreeRTOS's default)"
 #endif
 
 /** The notification used for thread flags: RTOSAL_FREERTOS_NOTIFY_INDEX + 1 unless defined
@@ -255,6 +261,31 @@
 #define RTOSAL_FREERTOS_HAS_POOL_HEAP 1
 #else
 #define RTOSAL_FREERTOS_HAS_POOL_HEAP 0
+#endif
+
+/* A thread nobody joins (xTaskCreate() alone, no record) and calloc/free (FreeRTOS's heap):
+ * the heap, no MPU wrappers (an unprivileged task couldn't reach the entry's data or the
+ * heap). Neither needs the calls OpenRTOSAL's own threads need. */
+#if (configSUPPORT_DYNAMIC_ALLOCATION == 1) && !RTOSAL_FREERTOS_MPU_WRAPPERS
+#define RTOSAL_FREERTOS_HAS_THREAD_DETACHED 1
+#define RTOSAL_FREERTOS_HAS_CALLOC 1
+#else
+#define RTOSAL_FREERTOS_HAS_THREAD_DETACHED 0
+#define RTOSAL_FREERTOS_HAS_CALLOC 0
+#endif
+
+/* Sleep: vTaskDelay(). */
+#if (INCLUDE_vTaskDelay == 1)
+#define RTOSAL_FREERTOS_HAS_SLEEP 1
+#else
+#define RTOSAL_FREERTOS_HAS_SLEEP 0
+#endif
+
+/* The scheduler's start and state: xTaskGetSchedulerState(). */
+#if (INCLUDE_xTaskGetSchedulerState == 1) || (configUSE_TIMERS == 1)
+#define RTOSAL_FREERTOS_HAS_SCHEDULER 1
+#else
+#define RTOSAL_FREERTOS_HAS_SCHEDULER 0
 #endif
 
 #ifdef __cplusplus
@@ -572,6 +603,13 @@ bool rtosal_freertos_thread_set_priority(rtosal_freertos_thread_t *thread,
                                          UBaseType_t priority);
 #endif
 
+#if RTOSAL_FREERTOS_HAS_THREAD_DETACHED
+/** A thread nobody joins (xTaskCreate(), no record): true if it started. @p entry must not
+ *  return: it ends with vTaskDelete(NULL) (docs/freertos.md). From a task or start-up code. */
+bool rtosal_freertos_thread_create_detached(uint32_t stack_bytes, rtosal_thread_fn_t entry,
+                                            void *arg, UBaseType_t priority, const char *name);
+#endif
+
 /** Milliseconds since an arbitrary origin, wrapping modulo 2^32. From a task. */
 uint32_t rtosal_freertos_time_ms(void);
 
@@ -731,6 +769,32 @@ void *rtosal_freertos_pool_alloc_from_isr(rtosal_freertos_pool_t *pool);
 
 /** rtosal_freertos_pool_free() from an interrupt. */
 bool rtosal_freertos_pool_free_from_isr(rtosal_freertos_pool_t *pool, void *block);
+#endif
+
+#if RTOSAL_FREERTOS_HAS_CALLOC
+/** @p count items of @p size bytes from FreeRTOS's heap (pvPortMalloc()), zeroed; NULL for 0,
+ *  a product above 0xFFFFFFFF (or SIZE_MAX), or a full heap. From a task or start-up code. */
+void *rtosal_freertos_calloc(uint32_t count, uint32_t size);
+
+/** Free memory from rtosal_freertos_calloc() (vPortFree()); NULL does nothing. From a task or
+ *  start-up code. */
+void rtosal_freertos_free(void *p);
+#endif
+
+#if RTOSAL_FREERTOS_HAS_SLEEP
+/** Sleep @p ms, rounded up to ticks (vTaskDelay()): 0 doesn't wait, 0xFFFFFFFF waits
+ *  portMAX_DELAY ticks. From a task only. */
+void rtosal_freertos_sleep_ms(uint32_t ms);
+#endif
+
+#if RTOSAL_FREERTOS_HAS_SCHEDULER
+/** Whether the scheduler has started: true also while it is suspended. From anywhere a task
+ *  or start-up code runs. */
+bool rtosal_freertos_scheduler_running(void);
+
+/** Start the scheduler (vTaskStartScheduler()) unless it runs: returns only if it couldn't
+ *  start, ran already, or ended (vTaskEndScheduler()), with false. From start-up code. */
+bool rtosal_freertos_scheduler_start(void);
 #endif
 
 #ifdef __cplusplus

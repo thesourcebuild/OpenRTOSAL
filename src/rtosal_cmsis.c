@@ -551,6 +551,54 @@ void rtosal_cmsis_queue_wake(void *arg)
 
 /* ---- Threads ---- */
 
+/* Whether a thread may be created now: with the kernel running, or initialized and not
+ * yet started (where nothing else runs). */
+static bool create_allowed(void)
+{
+  osKernelState_t state = kernel_state();
+
+  return (state == osKernelRunning) || (state == osKernelReady);
+}
+
+/* The checks every create makes before touching the RTOS. */
+static bool thread_args_ok(rtosal_thread_fn_t entry, osPriority_t priority)
+{
+  return (entry != NULL) && (priority > osPriorityIdle) && (priority < osPriorityISR) &&
+         create_allowed();
+}
+
+/* A heap stack: 0 is the layer's default; on Zephyr's layer at most the size it gives every
+ * heap thread (it ignores the one asked for); elsewhere a multiple of 8 bytes. */
+static bool heap_stack_ok(uint32_t stack_bytes)
+{
+#if defined(__ZEPHYR__)
+  return stack_bytes <= (uint32_t)CONFIG_CMSIS_V2_THREAD_DYNAMIC_STACK_SIZE;
+#else
+  return (stack_bytes & 7U) == 0U;
+#endif
+}
+
+/* Threads nobody joins: osThreadNew() alone, detached, with no record (so no malloc(), and
+ * self() finds nothing for them). Also with RTOSAL_CMSIS_NO_THREADS. */
+bool rtosal_cmsis_thread_create_detached(uint32_t stack_bytes, rtosal_thread_fn_t entry,
+                                         void *arg, osPriority_t priority, const char *name)
+{
+  osThreadAttr_t attr;
+  bool started = false;
+
+  if (heap_stack_ok(stack_bytes) && thread_args_ok(entry, priority))
+  {
+    (void)memset(&attr, 0, sizeof(attr));
+    attr.name = name;
+    attr.attr_bits = osThreadDetached;
+    attr.stack_size = stack_bytes;
+    attr.priority = priority;
+    started = (osThreadNew(entry, arg, &attr) != NULL);
+  }
+
+  return started;
+}
+
 #if RTOSAL_CMSIS_HAS_THREAD
 
 /* What a caller of the list lock accepts when the kernel isn't simply running. */
@@ -683,22 +731,6 @@ static void thread_trampoline(void *argument)
     /* A loop: a resume of the ended thread must not let it run on. */
     (void)osThreadSuspend(osThreadGetId());
   }
-}
-
-/* Whether a thread may be created now: with the kernel running, or initialized and not
- * yet started (where nothing else runs). */
-static bool create_allowed(void)
-{
-  osKernelState_t state = kernel_state();
-
-  return (state == osKernelRunning) || (state == osKernelReady);
-}
-
-/* The checks every create makes before touching the RTOS. */
-static bool thread_args_ok(rtosal_thread_fn_t entry, osPriority_t priority)
-{
-  return (entry != NULL) && (priority > osPriorityIdle) && (priority < osPriorityISR) &&
-         create_allowed();
 }
 
 /* Start a thread on @p rec: its done semaphore, then the record into the live list (with
@@ -865,17 +897,6 @@ bool rtosal_cmsis_thread_delete_static(rtosal_cmsis_thread_t *thread)
 }
 
 #endif /* RTOSAL_CMSIS_HAS_THREAD_STATIC */
-
-/* A heap stack: 0 is the layer's default; on Zephyr's layer at most the size it gives every
- * heap thread (it ignores the one asked for); elsewhere a multiple of 8 bytes. */
-static bool heap_stack_ok(uint32_t stack_bytes)
-{
-#if defined(__ZEPHYR__)
-  return stack_bytes <= (uint32_t)CONFIG_CMSIS_V2_THREAD_DYNAMIC_STACK_SIZE;
-#else
-  return (stack_bytes & 7U) == 0U;
-#endif
-}
 
 rtosal_cmsis_thread_t *rtosal_cmsis_thread_create_heap(uint32_t stack_bytes,
                                                        rtosal_thread_fn_t entry, void *arg,
@@ -1861,3 +1882,152 @@ uint32_t rtosal_cmsis_pool_available(rtosal_cmsis_pool_t *pool)
 }
 
 #endif /* RTOSAL_CMSIS_HAS_POOL */
+
+/* ---- calloc and free ---- */
+
+#if RTOSAL_CMSIS_HAS_CALLOC
+
+#if defined(__ZEPHYR__)
+
+/* Zephyr's layer: the system heap. Not a layer-made pool per block, which would take one of
+ * its CONFIG_CMSIS_V2_MEM_SLAB_MAX_COUNT control blocks (5 by default); and not k_calloc(),
+ * whose pointer-size header can leave the memory 4 mod 8 on a 32-bit target. */
+void *rtosal_cmsis_calloc(uint32_t count, uint32_t size)
+{
+  uint64_t bytes = (uint64_t)count * (uint64_t)size; /* at most (2^32 - 1)^2: no overflow */
+  void *p = NULL;
+
+  if ((bytes != 0U) && (bytes <= (uint64_t)UINT32_MAX) && ((uint64_t)(size_t)bytes == bytes))
+  {
+    p = k_aligned_alloc(8U, (size_t)bytes);
+    if (p != NULL)
+    {
+      (void)memset(p, 0, (size_t)bytes);
+    }
+  }
+
+  return p;
+}
+
+void rtosal_cmsis_free(void *p)
+{
+  if (p != NULL)
+  {
+    k_free(p);
+  }
+}
+
+#else
+
+/* Elsewhere: a memory pool of one block, from the kernel's memory rather than the C library's
+ * heap (newlib's malloc() isn't thread-safe under RTX5). The block starts with the pool's id
+ * (a pointer, at most 8 bytes); the caller gets the bytes after the first 8, which keeps the
+ * block's 8-byte alignment. */
+#define RTOSAL_CMSIS_CALLOC_HEAD 8U
+
+void *rtosal_cmsis_calloc(uint32_t count, uint32_t size)
+{
+  /* The id, then the items, rounded up to 8 (a layer may want whole pointers or words per
+   * block: RTX rounds to 4); in 64 bits, so nothing wraps. */
+  uint64_t bytes =
+      (((uint64_t)count * (uint64_t)size) + RTOSAL_CMSIS_CALLOC_HEAD + 7U) & ~(uint64_t)7U;
+  osKernelState_t state = kernel_state();
+  osMemoryPoolId_t pool;
+  uint8_t *block;
+  void *p = NULL;
+
+  /* RTX refuses a block of 2^31 bytes or more. Before osKernelInitialize() RTX's memory isn't
+   * set up: refused, as the creates are. */
+  if ((count != 0U) && (size != 0U) && (bytes < 0x80000000U) && (state != osKernelInactive) &&
+      (state != osKernelError))
+  {
+    pool = osMemoryPoolNew(1U, (uint32_t)bytes, NULL);
+    if (pool != NULL)
+    {
+      block = (uint8_t *)osMemoryPoolAlloc(pool, 0U);
+      if (block != NULL)
+      {
+        (void)memset(block, 0, (size_t)bytes);
+        (void)memcpy(block, &pool, sizeof(pool));
+        p = &block[RTOSAL_CMSIS_CALLOC_HEAD];
+      }
+      else
+      {
+        (void)osMemoryPoolDelete(pool);
+      }
+    }
+  }
+
+  return p;
+}
+
+void rtosal_cmsis_free(void *p)
+{
+  osMemoryPoolId_t pool;
+  uint8_t *block;
+
+  if (p != NULL)
+  {
+    block = (uint8_t *)p - RTOSAL_CMSIS_CALLOC_HEAD;
+    (void)memcpy(&pool, block, sizeof(pool));
+    (void)osMemoryPoolFree(pool, block);
+    (void)osMemoryPoolDelete(pool);
+  }
+}
+
+#endif /* __ZEPHYR__ */
+
+#endif /* RTOSAL_CMSIS_HAS_CALLOC */
+
+/* ---- Sleep and the kernel's start ---- */
+
+void rtosal_cmsis_sleep_ms(uint32_t ms)
+{
+  /* timeout_ticks(): RTOSAL_WAIT_FOREVER is osWaitForever, the rest rounded up to ticks (and
+   * capped where Zephyr's 32-bit timeouts need it). 0 calls nothing. */
+  if (ms != RTOSAL_NO_WAIT)
+  {
+    (void)osDelay(timeout_ticks(ms));
+  }
+}
+
+bool rtosal_cmsis_scheduler_running(void)
+{
+  osKernelState_t state = kernel_state();
+
+  return (state == osKernelRunning) || (state == osKernelLocked) ||
+         (state == osKernelSuspended);
+}
+
+bool rtosal_cmsis_scheduler_init(void)
+{
+#if defined(__ZEPHYR__)
+  return true; /* Zephyr's kernel runs before main() */
+#else
+  osKernelState_t state = kernel_state();
+  bool ready;
+
+  if (state == osKernelInactive)
+  {
+    ready = (osKernelInitialize() == osOK);
+  }
+  else
+  {
+    ready = (state == osKernelReady) || rtosal_cmsis_scheduler_running();
+  }
+
+  return ready;
+#endif
+}
+
+bool rtosal_cmsis_scheduler_start(void)
+{
+#if !defined(__ZEPHYR__)
+  if (!rtosal_cmsis_scheduler_running())
+  {
+    (void)osKernelStart(); /* returns only if it couldn't start */
+  }
+#endif
+
+  return false;
+}

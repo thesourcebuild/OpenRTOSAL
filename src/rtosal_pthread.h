@@ -1,8 +1,8 @@
 /**
  * @file rtosal_pthread.h
- * @brief OpenRTOSAL with POSIX threads (Linux, macOS): the lock, the wake and its wait,
- *        mutexes, semaphores, queues, threads, time, event flags, thread flags, timers and
- *        memory pools, OpenRTOSAL's own on pthread mutexes and condition variables.
+ * @brief OpenRTOSAL with POSIX threads (Linux, macOS): the lock, wake and wait, mutexes,
+ *        semaphores, queues, threads (also detached), time, sleep, event and thread flags,
+ *        timers, memory pools, calloc and free, on pthread mutexes and condition variables.
  *
  * Build: link rtosal_pthread (CMake), or add rtosal_pthread.c, src/ and the threads library;
  * a strict C99 file that includes this header defines _POSIX_C_SOURCE 200809L first.
@@ -37,6 +37,11 @@
 #define RTOSAL_PTHREAD_HAS_POOL_STATIC 1
 #define RTOSAL_PTHREAD_HAS_POOL_HEAP 1
 #define RTOSAL_PTHREAD_HAS_POOL_FROM_ISR 0
+#define RTOSAL_PTHREAD_HAS_THREAD_DETACHED 1
+#define RTOSAL_PTHREAD_HAS_CALLOC 1
+#define RTOSAL_PTHREAD_HAS_SLEEP 1
+/** No scheduler to start on a host: no scheduler function is declared. */
+#define RTOSAL_PTHREAD_HAS_SCHEDULER 0
 
 /** The usable event-flag bits: all 32. */
 #define RTOSAL_PTHREAD_EVENT_FLAGS_BITS 0xFFFFFFFFU
@@ -366,6 +371,23 @@ rtosal_pthread_thread_t *rtosal_pthread_thread_self(void);
 /** Change the thread's priority, keeping its policy: true when done; false for NULL, out of
  *  that policy's range, or an error. */
 bool rtosal_pthread_thread_set_priority(rtosal_pthread_thread_t *thread, int priority);
+
+/** A thread nobody joins (PTHREAD_CREATE_DETACHED, no record): true if it started; the
+ *  arguments as _create_heap()'s. The system frees its stack when it ends. */
+bool rtosal_pthread_thread_create_detached(uint32_t stack_bytes, rtosal_thread_fn_t entry,
+                                           void *arg, int priority, const char *name);
+
+/* ---- calloc, free and sleep ---------------------------------------------------------- */
+
+/** @p count items of @p size bytes from calloc(), zeroed; NULL for 0, a product above
+ *  0xFFFFFFFF (or SIZE_MAX), or no memory. */
+void *rtosal_pthread_calloc(uint32_t count, uint32_t size);
+
+/** Free memory from rtosal_pthread_calloc(); NULL does nothing. */
+void rtosal_pthread_free(void *p);
+
+/** Sleep at least @p ms (nanosleep(), carried on after a signal); 0 doesn't wait. */
+void rtosal_pthread_sleep_ms(uint32_t ms);
 
 /* ---- Time (TIME.md) ------------------------------------------------------------------ */
 

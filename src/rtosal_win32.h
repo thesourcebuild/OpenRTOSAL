@@ -1,8 +1,9 @@
 /**
  * @file rtosal_win32.h
  * @brief OpenRTOSAL with Win32 threads (Windows Vista or later): the lock, the wake (an
- *        auto-reset event) and its wait, mutexes, semaphores, queues, threads, time, event
- *        flags, thread flags, timers and memory pools, OpenRTOSAL's own on SRW locks.
+ *        auto-reset event) and its wait, mutexes, semaphores, queues, threads (also detached),
+ *        time, event flags, thread flags, timers and memory pools, OpenRTOSAL's own on SRW
+ *        locks; calloc, free and sleep.
  *
  * Build: link rtosal_win32 (CMake), or add rtosal_win32.c and src/ to the build.
  * Details: docs/win32.md; shared rules: the topic docs (README.md lists them).
@@ -36,6 +37,11 @@
 #define RTOSAL_WIN32_HAS_POOL_STATIC 1
 #define RTOSAL_WIN32_HAS_POOL_HEAP 1
 #define RTOSAL_WIN32_HAS_POOL_FROM_ISR 0
+#define RTOSAL_WIN32_HAS_THREAD_DETACHED 1
+#define RTOSAL_WIN32_HAS_CALLOC 1
+#define RTOSAL_WIN32_HAS_SLEEP 1
+/** No scheduler to start on a host: no scheduler function is declared. */
+#define RTOSAL_WIN32_HAS_SCHEDULER 0
 
 /** The usable event-flag bits: all 32. */
 #define RTOSAL_WIN32_EVENT_FLAGS_BITS 0xFFFFFFFFU
@@ -344,6 +350,24 @@ bool rtosal_win32_thread_suspend(rtosal_win32_thread_t *thread);
 /** Undo one suspend: true when done (also when it wasn't suspended); false for NULL or an
  *  error. */
 bool rtosal_win32_thread_resume(rtosal_win32_thread_t *thread);
+
+/** A thread nobody joins (no record; its handle closed at once): true if it started; the
+ *  arguments as _create_heap()'s. */
+bool rtosal_win32_thread_create_detached(uint32_t stack_bytes, rtosal_thread_fn_t entry,
+                                         void *arg, int priority, const char *name);
+
+/* ---- calloc, free and sleep ---------------------------------------------------------- */
+
+/** @p count items of @p size bytes from calloc(), zeroed; NULL for 0, a product above
+ *  0xFFFFFFFF (or SIZE_MAX), or no memory. */
+void *rtosal_win32_calloc(uint32_t count, uint32_t size);
+
+/** Free memory from rtosal_win32_calloc(); NULL does nothing. */
+void rtosal_win32_free(void *p);
+
+/** Sleep at least @p ms, on the performance counter (Sleep() until then): 0 doesn't wait;
+ *  0xFFFFFFFF sleeps for ever (Sleep(INFINITE)). */
+void rtosal_win32_sleep_ms(uint32_t ms);
 
 /* ---- Time (TIME.md) ------------------------------------------------------------------ */
 

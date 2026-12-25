@@ -19,13 +19,14 @@ add_subdirectory(<OpenRTOSAL>)
 target_link_libraries(app PRIVATE rtosal_win32)
 ```
 
-The target exists in a Windows build for the host itself (not a cross build), with MSVC or
-MinGW. Without CMake, add `src/rtosal_win32.c` and `src/` to the build. Nothing more is
-linked: threads come from the C runtime's `_beginthreadex()`.
+The target exists in a Windows build, for the host itself or a cross build for Windows
+(MinGW from Linux, say), with MSVC or MinGW. Without CMake, add `src/rtosal_win32.c` and
+`src/` to the build. Nothing more is linked: threads come from the C runtime's
+`_beginthreadex()`.
 
 **Windows Vista or later.** The adapter uses Vista's API: SRW locks, condition variables,
-`GetTickCount64()`, `InitOnceExecuteOnce()` and `GetThreadId()`. A build that defines
-`_WIN32_WINNT` must give it `0x0600` or above.
+`InitOnceExecuteOnce()` and `GetThreadId()`. A build that defines `_WIN32_WINNT` must give it
+`0x0600` or above.
 
 The header includes `<stddef.h>`, `<windows.h>` and `rtosal.h`. There is nothing to
 configure: no build-wide `RTOSAL_*` definition. Every feature is declared on every Win32
@@ -45,7 +46,11 @@ functions are always declared.
 | `RTOSAL_WIN32_HAS_THREAD_FLAGS` | 1 | `thread_flags_set` |
 | `RTOSAL_WIN32_HAS_THREAD_FLAGS_SELF` | 1 | `thread_flags_wait`, `_clear`, `_get` |
 | `RTOSAL_WIN32_HAS_POOL`, `RTOSAL_WIN32_HAS_POOL_STATIC`, `RTOSAL_WIN32_HAS_POOL_HEAP` | 1 | the pool calls and both kinds of helper |
+| `RTOSAL_WIN32_HAS_THREAD_DETACHED` | 1 | `thread_create_detached` |
+| `RTOSAL_WIN32_HAS_CALLOC` | 1 | `calloc`, `free` |
+| `RTOSAL_WIN32_HAS_SLEEP` | 1 | `sleep_ms` |
 | `RTOSAL_WIN32_HAS_TIME_MS_FROM_ISR`, `RTOSAL_WIN32_HAS_EVENT_FLAGS_FROM_ISR`, `RTOSAL_WIN32_HAS_THREAD_FLAGS_FROM_ISR`, `RTOSAL_WIN32_HAS_POOL_FROM_ISR` | 0 | nothing |
+| `RTOSAL_WIN32_HAS_SCHEDULER` | 0 | nothing: there is no scheduler to start |
 
 A host has no interrupts, so no `_from_isr` function is declared, not even the semaphore's
 give or the queue's send. Two helper pairs don't exist on Win32, because Windows makes the
@@ -117,10 +122,14 @@ Shared rules: [README](../README.md) ("The three functions") and
   waits up to that many milliseconds, so up to `0xFFFFFFFE` ms (about 49.7 days). Unlike the
   wake's wait, they don't wait at 0: `rtosal_win32_queue_receive(q, &m, lib_poll())` returns at
   once when the poll returns 0.
-- **Their clock is `GetTickCount64()`,** whose ticks are about 15.6 ms, so such a wait can end
-  up to a tick early or late. This holds for the mutex, semaphore, queue, event-flag,
-  thread-flag and pool waits. Only `time_ms`, `time_ms64` and the timers' deadlines use the
-  performance counter ([Time](#time)). Neither clock follows the wall clock.
+- **Their clock is the performance counter**, the clock of `time_ms` ([Time](#time)), read in
+  microseconds: each wait keeps its deadline there, and a wait that Windows ends before it
+  (its timer ticks about every 15.6 ms, and a timed `SleepConditionVariableSRW()` can end a
+  little early) waits again for the rest. So such a wait never ends before its time, and may
+  end up to a timer tick late. This holds for the mutex, semaphore, queue, event-flag,
+  thread-flag and pool waits, and for `rtosal_win32_sleep_ms`. The clock doesn't follow the
+  wall clock. (Before 0.6.0 these waits measured against `GetTickCount64()`, and could end up
+  to a tick early.)
 - **Ends:** a wait whose deadline has passed checks once more whether what it waited for has
   come (a waiter that timed out may have taken the wake meant for it). A wait that ends in an
   error other than its timeout returns `false`.
@@ -167,7 +176,7 @@ Shared rules: [CREATING_OBJECTS.md](../CREATING_OBJECTS.md).
 - **The owner is kept by thread id,** and Windows reuses the id of a thread that has exited.
   So a mutex left locked by a thread that exited may look owned by a newer thread with its id.
 - **No priority inheritance.**
-- A timed lock waits against `GetTickCount64()`
+- A timed lock waits on the performance counter
   ([Timeouts and the clocks](#timeouts-and-the-clocks)).
 - Delete returns `false` while the mutex is held or a thread waits on it.
 
@@ -235,8 +244,13 @@ Shared rules: [QUEUES.md](../QUEUES.md).
 
 - **Heap only:** `rtosal_win32_thread_create_heap` takes the record (`rtosal_win32_thread_t`,
   the handle) from `malloc()`, and the thread from the C runtime's `_beginthreadex()`, so the
-  thread may use the C library. Windows makes the stack: `stack_bytes` goes to
-  `_beginthreadex()` as the stack size, and 0 takes the program's default.
+  thread may use the C library. Windows makes the stack, as a reservation
+  (`STACK_SIZE_PARAM_IS_A_RESERVATION`): Windows commits its pages only as the stack grows
+  into them, so a large `stack_bytes` costs address space, not memory. The reservation is
+  `stack_bytes`, but never less than the program's default reserve (its executable's
+  `SizeOfStackReserve`: 1 MiB with MSVC's linker, 2 MiB with MinGW's), so a small
+  `stack_bytes` still leaves the stack the room it had before 0.6.0, when `stack_bytes` was
+  the initial commit; it is rounded up to 64 KiB. 0 takes the program's default.
 - **The record** holds the thread's `HANDLE`, the entry and its argument, a cancel mark, and
   the thread's flags with an SRW lock and a condition variable of their own
   ([Thread flags](#thread-flags)).
@@ -265,6 +279,14 @@ Shared rules: [QUEUES.md](../QUEUES.md).
   needs that lock next.
 - **Resume** (`ResumeThread()`) undoes one suspend. Resuming a thread that isn't suspended
   returns `true` and does nothing.
+- **A thread nobody joins**, `rtosal_win32_thread_create_detached(stack_bytes, entry, arg,
+  priority, name)`, starts as a heap thread does (suspended, its priority set, then resumed;
+  its stack reserved as above), then closes its handle at once. It has no record: its entry
+  and argument travel in a small block from `malloc()`, with the cancel mark, which the new
+  thread frees before it runs the entry (and the creator frees if the priority or the resume
+  failed, once the thread has returned). `true` if it started. When the entry returns the
+  thread ends and Windows frees it. `rtosal_win32_thread_self()` is NULL in it, and it has no
+  thread flags. It needs no TLS index.
 
 ```c
 rtosal_win32_thread_t *t = rtosal_win32_thread_create_heap(0U, worker, &ctx,
@@ -281,17 +303,28 @@ Shared rules: [THREADS.md](../THREADS.md).
 ## Time
 
 - `rtosal_win32_time_ms64()` reads `QueryPerformanceCounter()` and
-  `QueryPerformanceFrequency()`, as `c / f * 1000 + (c % f) * 1000 / f`, which can't overflow
-  (`c * 1000 / f` could). Its resolution is 1 ms (the counter is far finer); its origin is
-  arbitrary (about the boot); it never goes back and isn't a calendar time. It is 0 if the
-  counter can't be read, which doesn't happen on Windows XP or later.
+  `QueryPerformanceFrequency()` as microseconds, `c / f * 10^6 + (c % f) * 10^6 / f` (which
+  can't overflow, where `c * 10^6 / f` could), divided by 1000: the same count as
+  `c / f * 1000 + (c % f) * 1000 / f`. Its resolution is 1 ms (the counter is far finer); its
+  origin is arbitrary (about the boot); it never goes back and isn't a calendar time. It is 0
+  if the counter can't be read, which doesn't happen on Windows XP or later.
 - `rtosal_win32_time_ms()` is the low 32 bits of the same count, so it wraps every 2^32 ms
   (about 49.7 days); compare with `(uint32_t)(now - start) >= period`.
-- The waits don't use this clock: they measure against `GetTickCount64()`
+- The waits use the same counter, in microseconds
   ([Timeouts and the clocks](#timeouts-and-the-clocks)).
 - Any thread.
+- **Sleep:** `rtosal_win32_sleep_ms(ms)` calls `Sleep()` until the performance counter has
+  passed `ms` (a `Sleep()` may end a little early), so it sleeps at least `ms`, and up to a
+  timer tick more. 0 calls nothing; `0xFFFFFFFF` is `Sleep(INFINITE)`: forever. Any thread.
 
 Shared rules: [TIME.md](../TIME.md).
+
+## calloc and free
+
+`rtosal_win32_calloc(count, size)` is the C runtime's `calloc()`, and `rtosal_win32_free(p)`
+its `free()` (NULL does nothing). It gives NULL for a count or size of 0, and for a product
+above `0xFFFFFFFF` (or `SIZE_MAX`), checked before `calloc()` is called; else NULL when there
+is no memory. Any thread.
 
 ## Event flags
 
@@ -310,7 +343,7 @@ Shared rules: [TIME.md](../TIME.md).
   others wait on. A wait that fails (its time ran out, or a `RTOSAL_NO_WAIT` poll) clears
   nothing: an `RTOSAL_FLAGS_ALL | RTOSAL_FLAGS_CLEAR` poll that finds half the bits set leaves
   them set.
-- Timeouts against `GetTickCount64()`
+- Timeouts on the performance counter
   ([Timeouts and the clocks](#timeouts-and-the-clocks)). Delete returns `false` while a thread
   waits.
 
@@ -390,7 +423,7 @@ Shared rules: [EVENT_FLAGS.md](../EVENT_FLAGS.md).
 - **Heap create** is one `malloc()`: the control block, rounded up to the alignment, then the
   blocks (`malloc()` aligns for any type). NULL as the static create, or when the total is
   above `UINT32_MAX` bytes.
-- **Alloc** waits up to `ms`, against `GetTickCount64()`
+- **Alloc** waits up to `ms`, on the performance counter
   ([Timeouts and the clocks](#timeouts-and-the-clocks)). Blocks are handed out most recently
   freed first.
 - **Free** is checked before use: `false` for NULL, a pointer outside the pool's buffer or not
@@ -416,7 +449,7 @@ Shared rules: [POOLS.md](../POOLS.md).
 
 | What | Limit |
 |---|---|
-| A call that waits (`ms`) | `RTOSAL_NO_WAIT`: no wait; `RTOSAL_WAIT_FOREVER`: no deadline; otherwise 1 to `0xFFFFFFFE` ms (about 49.7 days), against `GetTickCount64()` (up to a tick, about 15.6 ms, early or late) |
+| A call that waits (`ms`) | `RTOSAL_NO_WAIT`: no wait; `RTOSAL_WAIT_FOREVER`: no deadline; otherwise 1 to `0xFFFFFFFE` ms (about 49.7 days), on the performance counter: never early, up to a timer tick (about 15.6 ms) late |
 | `rtosal_win32_wait` | 1 to `0xFFFFFFFE` ms (`0xFFFFFFFF` waits `0xFFFFFFFE`); never forever |
 | Time | 1 ms resolution; `time_ms` wraps every 2^32 ms |
 | Event-flag and thread-flag bits | all 32 |
@@ -426,6 +459,9 @@ Shared rules: [POOLS.md](../POOLS.md).
 | Pool | stride times `count` within `UINT32_MAX` bytes (heap: plus the control block) |
 | Timer period | 1 to `UINT32_MAX` ms; a call may be late by up to Windows' timer tick |
 | Thread priority | the seven documented `THREAD_PRIORITY_` values |
+| Thread stack | reserved: at least the program's default reserve, at most `UINT_MAX` bytes |
+| `calloc` | `count * size` up to `0xFFFFFFFF` (and `SIZE_MAX`) |
+| `sleep_ms` | never early; `0xFFFFFFFF` sleeps forever |
 
 ## Not tested here
 

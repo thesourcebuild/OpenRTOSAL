@@ -197,6 +197,6 @@ the recursive types are the same structure.
 - **Win32 keeps the owner by thread id,** and Windows reuses the id of a thread that has
   exited: a mutex left locked by a thread that exited may look owned by a newer thread with
   that id.
-- **Timed waits:** on POSIX threads against `CLOCK_MONOTONIC` (macOS: `CLOCK_REALTIME`), on
-  Win32 against `GetTickCount64()`, whose ticks are about 15.6 ms
+- **Timed waits:** on POSIX threads against `CLOCK_MONOTONIC` (macOS: relative waits for the
+  time left on it), on Win32 against the performance counter, never early
   ([TIME.md](TIME.md#timeouts)).

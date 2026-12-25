@@ -42,15 +42,17 @@ the kernel version, which the header tests with `defined()` first, so it builds 
 | Switch | What it gives here |
 |---|---|
 | `configTASK_NOTIFICATION_ARRAY_ENTRIES` | Required. The wake's notification must be below it, and so must the thread flags' (2 or more entries by default): [Build-wide definitions](#build-wide-definitions). |
+| `configUSE_TASK_NOTIFICATIONS` | Required: 1, FreeRTOS's default. The wake and thread flags are task notifications; 0 is an `#error`, which names it (else the link would fail on FreeRTOS's notify functions). |
 | `configSUPPORT_STATIC_ALLOCATION` | Every `_create_static` helper. Also the heap timers and heap pools, which are static FreeRTOS objects inside one `pvPortMalloc()` block. |
-| `configSUPPORT_DYNAMIC_ALLOCATION` | Every `_create_heap` helper. |
+| `configSUPPORT_DYNAMIC_ALLOCATION` | Every `_create_heap` helper; threads nobody joins; calloc and free. |
+| `INCLUDE_vTaskDelay` | `rtosal_freertos_sleep_ms`. |
 | `configUSE_MUTEXES` | The mutex helpers; `rtosal_freertos_wake_self` and threads (or `INCLUDE_xTaskGetCurrentTaskHandle`); the holder check ([Mutexes](#mutexes)). FreeRTOS refuses recursive mutexes without it. |
 | `INCLUDE_xSemaphoreGetMutexHolder` | The holder check on unlock, with `configUSE_MUTEXES 1`. |
 | `configUSE_RECURSIVE_MUTEXES` | Recursive mutexes. |
 | `configUSE_COUNTING_SEMAPHORES` | Semaphores with a maximum above 1 (without it such a create gives NULL); memory pools. |
 | `INCLUDE_vTaskSuspend`, `INCLUDE_vTaskDelete` | Threads, and so thread flags. |
 | `INCLUDE_xTaskGetCurrentTaskHandle` | `rtosal_freertos_wake_self` and threads (or `configUSE_MUTEXES`). |
-| `INCLUDE_xTaskGetSchedulerState` | Threads (or `configUSE_TIMERS`); `rtosal_freertos_wake_self`'s NULL before the scheduler starts (or `configUSE_TIMERS`). |
+| `INCLUDE_xTaskGetSchedulerState` | Threads (or `configUSE_TIMERS`); `rtosal_freertos_wake_self`'s NULL before the scheduler starts (or `configUSE_TIMERS`); the scheduler functions (or `configUSE_TIMERS`). |
 | `INCLUDE_vTaskPrioritySet` | `rtosal_freertos_thread_set_priority`. |
 | `configUSE_EVENT_GROUPS` | Event flags, unless defined as 0. |
 | `configUSE_TIMERS` | Timers and `rtosal_freertos_event_flags_set_from_isr`, together with `INCLUDE_xTimerPendFunctionCall`. |
@@ -62,9 +64,9 @@ the kernel version, which the header tests with `defined()` first, so it builds 
 | `configINITIAL_TICK_COUNT` | Where `rtosal_freertos_time_ms` starts (not on ESP-IDF). |
 | `configMAX_PRIORITIES` | Thread priorities are below it. |
 | `configMAX_TASK_NAME_LEN` | FreeRTOS copies a thread's name up to it. |
-| `configSTACK_DEPTH_TYPE` | From V11.1, the type of a thread's stack depth, which limits the stack's size (before V11.1: `uint32_t`). |
+| `configSTACK_DEPTH_TYPE` | The type of `xTaskCreate()`'s stack depth, which limits a detached thread's stack (16 bits by default before V11, `StackType_t` from V11); from V11.1 also `xTaskCreateStatic()`'s, which limits the other threads' stacks (before V11.1 that one is `uint32_t`). |
 | `configNUMBER_OF_CORES`; `configNUM_CORES`, `portNUM_PROCESSORS` | Multi-core ([SMP](#smp)). |
-| `portUSING_MPU_WRAPPERS` | With 1, no threads, thread flags, timers, pools or `event_flags_set_from_isr` ([The MPU wrappers](#the-mpu-wrappers)). |
+| `portUSING_MPU_WRAPPERS` | With 1, no threads (detached ones too), thread flags, timers, pools, calloc and free, or `event_flags_set_from_isr` ([The MPU wrappers](#the-mpu-wrappers)). |
 
 ## What's available
 
@@ -98,6 +100,10 @@ is 0 isn't declared, so a call is a compile error that names it.
 | `POOL`, `POOL_FROM_ISR` | `configUSE_COUNTING_SEMAPHORES 1`, no MPU wrappers | `pool_alloc`, `_free`, `_available`; `_alloc_from_isr`, `_free_from_isr` |
 | `POOL_STATIC` | `POOL` and static allocation | `pool_create_static`, `pool_delete_static` |
 | `POOL_HEAP` | `POOL_STATIC` and dynamic allocation | `pool_create_heap`, `pool_delete_heap` |
+| `THREAD_DETACHED` | `configSUPPORT_DYNAMIC_ALLOCATION 1`, no MPU wrappers | `thread_create_detached` |
+| `CALLOC` | `configSUPPORT_DYNAMIC_ALLOCATION 1`, no MPU wrappers | `calloc`, `free` |
+| `SLEEP` | `INCLUDE_vTaskDelay 1` | `sleep_ms` |
+| `SCHEDULER` | `INCLUDE_xTaskGetSchedulerState 1` or `configUSE_TIMERS 1` | `scheduler_running`, `scheduler_start` |
 
 The lock, the wake, the wait, `mutex_lock` and `mutex_unlock`, the semaphore give, take and
 count (and `semaphore_give_from_isr`), the queue send, receive, peek, count and reset (and
@@ -127,11 +133,17 @@ versions, these aren't declared:
 - **Timers:** their delete needs `xTimerPendFunctionCall()`, which is privileged, and whose MPU
   wrapper was removed in V10.5.0.
 - **Pools:** they take critical sections, which fault in unprivileged tasks.
+- **Threads nobody joins:** `xTaskCreate()` (`MPU_xTaskCreate()`) without `portPRIVILEGE_BIT`
+  in the priority, which OpenRTOSAL's priority check refuses, makes an unprivileged task that
+  can't reach the entry's data.
+- **calloc and free:** FreeRTOS's heap is privileged data (`PRIVILEGED_DATA` in `heap_4.c`),
+  so they would fault in an unprivileged task.
 - **`rtosal_freertos_event_flags_set_from_isr`:** under wrappers v2 without
   `configUSE_TRACE_FACILITY`, `xEventGroupSetBitsFromISR()` becomes a pended raw
   `xEventGroupSetBits()` on an index handle.
 
-The time functions and the other event-flag functions are declared.
+The time functions, the other event-flag functions, sleep and the scheduler functions are
+declared.
 
 ## Build-wide definitions
 
@@ -163,7 +175,9 @@ FreeRTOS runs code in four places here: tasks; interrupts; `main()` before
 | Functions | Where |
 |---|---|
 | The lock hooks, `rtosal_freertos_wait`, and every call with a timeout: `mutex_lock` (and `mutex_unlock`), `recursive_mutex_lock` (and its unlock), `semaphore_take`, `queue_send`, `queue_receive`, `event_flags_wait`, `thread_flags_wait`, `pool_alloc` | a task, with the scheduler running and not suspended |
-| Thread, event-flag and pool creates (`_create_static`, `_create_heap`) | a task, or `main()` before the scheduler starts |
+| Thread, event-flag and pool creates (`_create_static`, `_create_heap`), `thread_create_detached`, `calloc`, `free`, `scheduler_running` | a task, or `main()` before the scheduler starts |
+| `sleep_ms` (but 0) | a task, with the scheduler running and not suspended |
+| `scheduler_start` | `main()` |
 | `wake_self`, `thread_self`, and `thread_flags_wait`, `_clear` and `_get` | the task they act on: the calling one (thread flags: a thread OpenRTOSAL created) |
 | Every timer function, create and delete included | a task; never an interrupt or a timer callback |
 | Every other function without `_from_isr`: the mutex, semaphore and queue creates and every delete; `wake`, `queue_wake`, `semaphore_give`, `semaphore_count`, `queue_peek`, `queue_count`, `queue_reset`, `event_flags_set`, `_clear`, `_get`, `thread_flags_set`, `pool_free`, `pool_available`, `thread_join`, `thread_suspend`, `thread_resume`, `thread_set_priority`, `time_ms`, `time_ms64` | a task |
@@ -174,10 +188,15 @@ FreeRTOS runs code in four places here: tasks; interrupts; `main()` before
   documentation. As with FreeRTOS's own `FromISR` calls, the interrupt's priority must be one
   FreeRTOS allows (on ports with `configMAX_SYSCALL_INTERRUPT_PRIORITY`, no more urgent than
   it). Never call them from a task or a timer callback.
+- **FreeRTOS's Windows port** (`MSVC-MingW`) defines `portYIELD_FROM_ISR(x)` as `return x`,
+  for its simulated interrupt handlers, which return whether to switch. Under `_WIN32` the
+  adapter therefore doesn't yield in its `_from_isr` functions: a simulated interrupt handler
+  that calls one returns its own result, as the port asks.
 - **No thread function in an interrupt:** `vTaskResume()` from an interrupt corrupts the
   lists, and `thread_self()` takes a critical section.
-- **Before the scheduler starts**, in `main()`: threads, event-flag groups and pools may be
-  created there. `thread_join`, the thread deletes and `thread_set_priority` return `false`,
+- **Before the scheduler starts**, in `main()`: threads (detached ones too), event-flag groups
+  and pools may be created there, and `calloc` may be called. `thread_join`, the thread deletes
+  and `thread_set_priority` return `false`,
   `thread_self()` returns NULL, and `wake_self()` returns NULL where FreeRTOS can tell
   (`INCLUDE_xTaskGetSchedulerState 1` or `configUSE_TIMERS 1`). Nothing waits there.
 - On ESP-IDF the time functions read `esp_timer`, which works in any context ([Time](#time)).
@@ -458,7 +477,19 @@ Shared rules, and the queue wake's example: [QUEUES.md](../QUEUES.md).
   OpenRTOSAL didn't create, and before the scheduler starts.
 - **Suspend and resume** are `vTaskSuspend()` and `vTaskResume()`. Resuming a thread that
   isn't suspended returns `true` and does nothing.
-- **There is no sleep:** `rtosal_freertos_wait(ms)` sleeps, and can be woken.
+- **A thread nobody joins**, `rtosal_freertos_thread_create_detached(stack_bytes, entry, arg,
+  priority, name)`, is `xTaskCreate(entry, name, depth, arg, priority, NULL)` and nothing
+  more: no record, no semaphore, no start function. `true` if FreeRTOS created it. The entry
+  runs as the task itself, so **it must not return**: it ends with `vTaskDelete(NULL)`, and
+  the idle task then frees its task and stack. `thread_self()` is NULL in it, and it has no
+  thread flags. The checks are `_create_heap`'s (an entry, a priority below
+  `configMAX_PRIORITIES`, a non-zero whole number of `StackType_t`), and the words must fit
+  `configSTACK_DEPTH_TYPE`, `xTaskCreate()`'s depth type (16 bits by default before V11): a
+  stack of 65536 words or more on such a kernel gives `false` rather than one cut short. It
+  needs only `configSUPPORT_DYNAMIC_ALLOCATION 1` (`RTOSAL_FREERTOS_HAS_THREAD_DETACHED`), not
+  the switches of OpenRTOSAL's own threads, so it is also there on a multi-core kernel from
+  before V11. It may be called before the scheduler starts.
+- **Sleep:** `rtosal_freertos_sleep_ms(ms)` is `vTaskDelay()` ([Time](#time)).
 
 ```c
 static rtosal_freertos_thread_t s_worker;                     /* the record */
@@ -773,6 +804,28 @@ if (m != NULL)
 
 Shared rules: [POOLS.md](../POOLS.md).
 
+## calloc, free, sleep and the scheduler
+
+- **calloc** (`RTOSAL_FREERTOS_HAS_CALLOC`: `configSUPPORT_DYNAMIC_ALLOCATION 1`, no MPU
+  wrappers) is `pvPortMalloc()` and `memset()`: FreeRTOS's heap, aligned to
+  `portBYTE_ALIGNMENT`, never the C library's (unless the heap is `heap_3.c`, which wraps
+  `malloc()`). NULL for a count or size of 0, a product above `0xFFFFFFFF` (or `SIZE_MAX`),
+  checked before FreeRTOS is called, or a full heap. **free** is `vPortFree()`; NULL does
+  nothing. From a task, or `main()` before the scheduler starts.
+- **Sleep** (`RTOSAL_FREERTOS_HAS_SLEEP`: `INCLUDE_vTaskDelay 1`),
+  `rtosal_freertos_sleep_ms(ms)`, is `vTaskDelay()` with `ms` rounded up to ticks as the timed
+  waits are, at least one, below `portMAX_DELAY`. 0 calls nothing (so it is safe anywhere,
+  also with the scheduler suspended). `0xFFFFFFFF` is `vTaskDelay(portMAX_DELAY)`: the longest
+  delay, still finite (`vTaskDelay()` has no "forever"). From a task, with the scheduler
+  running and not suspended.
+- **The scheduler** (`RTOSAL_FREERTOS_HAS_SCHEDULER`: `INCLUDE_xTaskGetSchedulerState 1` or
+  `configUSE_TIMERS 1`): `rtosal_freertos_scheduler_running()` is `xTaskGetSchedulerState()`
+  not being `taskSCHEDULER_NOT_STARTED`, so it is `true` also while the scheduler is suspended.
+  `rtosal_freertos_scheduler_start()` calls `vTaskStartScheduler()` when it isn't running yet,
+  and returns `false`: only if the start failed (no memory for the idle or timer task), on a
+  port where `vTaskEndScheduler()` ends it (the POSIX port), or at once when it runs already.
+  On ESP-IDF the scheduler runs before `app_main()`: running is `true`, start is `false`.
+
 ## ESP-IDF
 
 - **The component.** This repository's folder is the ESP-IDF component `OpenRTOSAL`, with the
@@ -802,10 +855,16 @@ Shared rules: [POOLS.md](../POOLS.md).
   `xTimerPendFunctionCallFromISR()` (the trace facility is off by default); either way it runs
   in the timer task.
 - **24 usable event-flag bits**, with ESP-IDF's 32-bit ticks.
+- **Threads nobody joins** are `xTaskCreate()`, which ESP-IDF turns into an unpinned task
+  (`tskNO_AFFINITY`). ESP-IDF's `StackType_t` is a byte, so the stack's "words" are bytes, and
+  its `configSTACK_DEPTH_TYPE` is `uint32_t`. A task function that returns makes ESP-IDF abort:
+  end with `vTaskDelete(NULL)`.
 - **Dual core:** where ESP-IDF's FreeRTOS defines `configNUMBER_OF_CORES`, every function is
   built for the dual-core ESP32 (81 `rtosal_freertos_*` functions with a notification array
-  of 2). Older ESP-IDF versions (`configNUM_CORES` or `portNUM_PROCESSORS` above 1, without
-  `configNUMBER_OF_CORES`) have no threads and no thread flags ([SMP](#smp)).
+  of 2, built with 0.4.0; 0.6.0's six new ones have their switches on in ESP-IDF v6.1's
+  `FreeRTOSConfig.h`, but weren't built on ESP-IDF here). Older ESP-IDF versions
+  (`configNUM_CORES` or `portNUM_PROCESSORS` above 1, without `configNUMBER_OF_CORES`) have no
+  threads and no thread flags ([SMP](#smp)), but threads nobody joins.
 
 ## SMP
 
@@ -842,25 +901,30 @@ Shared rules: [POOLS.md](../POOLS.md).
 | Semaphore | A maximum that fits `UBaseType_t`. |
 | Recursive mutex | Depth counted in `UBaseType_t`, unchecked. |
 | Queue | `item_size` and `length` each fit `UBaseType_t`; `item_size * length` fits `uint32_t` and `size_t` (heap: with the control block). |
-| Thread | A stack of whole `StackType_t`, its word count within the depth's type; a priority below `configMAX_PRIORITIES`. |
+| Thread | A stack of whole `StackType_t`, its word count within the depth's type (a detached thread: `configSTACK_DEPTH_TYPE`); a priority below `configMAX_PRIORITIES`. |
+| `calloc` | `count * size` up to `0xFFFFFFFF`, and `size_t`. |
+| `sleep_ms` | As a finite timeout; `0xFFFFFFFF` is `portMAX_DELAY` ticks. |
 | Memory pool | `count` fits `UBaseType_t`; the block and `count` blocks fit `uint32_t` and `size_t` (heap: with the record and the pad). |
 | `time_ms` | Wraps modulo 2^32 ms (about 49.7 days); may jump once every 2^W ticks ([Time](#time)). |
 | One-shot timer's `is_active` | Exact only within 2^W ticks of its start (W = 64 on common ports). |
 
 ## Not tested here
 
-The tests (`tests/freertos_posix`, F01-F12) run on FreeRTOS-Kernel V11 on its POSIX port: one
-core, a 64-bit tick at 1 kHz, and the `_from_isr` calls made inside a critical section (the
-port's interrupt mask does nothing), plus a second build with
-`INCLUDE_xSemaphoreGetMutexHolder 1`. The rest:
+The tests (`tests/freertos_posix`, F01-F16) run on FreeRTOS-Kernel V11 on its POSIX port
+(V11.3.3, and Raspberry Pi's V11.1.0+): one core, a 64-bit tick at 1 kHz, and the `_from_isr`
+calls made inside a critical section (the port's interrupt mask does nothing), plus a second
+build with `INCLUDE_xSemaphoreGetMutexHolder 1` and a third with a 16-bit
+`configSTACK_DEPTH_TYPE`. The rest:
 
 - **On a board only:** the Pico app (`tests/freertos_pico_smp`) is built here, and its checks
   run only on a Pico W or Pico 2 W: S01 and S02 (thread delete across cores), S03 (a real
   32-bit tick wrap: `time_ms` and `time_ms64` against the hardware timer, `time_ms_from_isr`
   from a hardware alarm interrupt, a one-shot timer across the wrap) and S04 (thread flags
   across both cores). Real interrupts and `portYIELD_FROM_ISR()` run only there.
-- **Only compiled:** the MPU wrappers (v1 and v2, the `ARM_CM4_MPU` port); ESP-IDF (a
-  dual-core ESP32 build); and configurations with timers off, without
+- **Only compiled:** the MPU wrappers (v1 and v2, the `ARM_CM4_MPU` port); the Windows port
+  (`tests/freertos_win32`, MSVC and MinGW); ESP-IDF (a dual-core ESP32 build, with 0.4.0's
+  functions; 0.6.0's new ones weren't built on ESP-IDF); and configurations with timers off,
+  without
   `INCLUDE_xTimerPendFunctionCall`, with event groups off, with a notification array of 1,
   with a 16-bit tick, with a kernel version below V10.4.4, and multi-core kernels from before
   V11, each checked to declare what its gates say.

@@ -17,7 +17,9 @@ thread flags, bits that other threads and interrupts send it
 
 2. **It ends when the entry returns.** Returning is the clean way to end a thread on every
    RTOS (OpenRTOSAL runs the entry inside a start function of its own, which handles the
-   return; on FreeRTOS a task function that returns would otherwise be a fault).
+   return; on FreeRTOS a task function that returns would otherwise be a fault). A thread
+   nobody joins, on FreeRTOS and CMSIS-FreeRTOS, has no such start function: its entry must
+   not return ([below](#threads-nobody-joins)).
 3. **Join it:** `rtosal_<rtos>_thread_join(t)` waits until the thread has ended. It has no
    timeout. Joining again returns `true` again, and several threads may join the same thread
    at once.
@@ -132,6 +134,7 @@ thread a create helper returned.
 | `rtosal_<rtos>_thread_set_priority(t, priority)` | changes the thread's priority | `true` when done; `false` for NULL, a priority out of range, before the scheduler runs, or an RTOS error |
 | `rtosal_<rtos>_thread_suspend(t)` | stops the thread until it is resumed | `true` when done; `false` for NULL or an RTOS error |
 | `rtosal_<rtos>_thread_resume(t)` | lets a suspended thread run again | `true` when done; `false` for NULL or an RTOS error ([below](#suspend-and-resume)) |
+| `rtosal_<rtos>_thread_create_detached(stack_bytes, entry, arg, priority, name)` | a thread nobody joins, with no record: FreeRTOS, CMSIS-RTOS2, POSIX threads and Win32 ([below](#threads-nobody-joins)) | `true` if it started, `false` if not |
 
 **ThreadX's `_create_heap` takes the byte pool first:**
 `rtosal_threadx_thread_create_heap(pool, stack_bytes, entry, arg, priority, name)`.
@@ -198,6 +201,40 @@ task notification, the layer's thread flags), and the record holds nothing for t
   that a plain array lacks.
 - **POSIX threads:** a static stack must be at least `PTHREAD_STACK_MIN` (128 KiB on arm64
   Linux) and page-aligned; glibc doesn't check either.
+- **Win32:** the stack is reserved, never less than the program's default reserve (its
+  executable's `SizeOfStackReserve`, 1 MiB with MSVC's linker and 2 MiB with MinGW's), and
+  Windows commits its pages only as the stack grows into them.
+
+## Threads nobody joins
+
+`rtosal_<rtos>_thread_create_detached(stack_bytes, entry, arg, priority, name)` starts a
+thread that nobody joins or deletes: OpenRTOSAL keeps no record of it, so there is no handle,
+only `true` if it started and `false` if not. When it ends, the RTOS frees what it used. It
+is for a thread that lives as long as the program, or ends on its own, where a record would
+only be memory to keep and free.
+
+| RTOS | How | What it allocates | Its end |
+|---|---|---|---|
+| FreeRTOS | `xTaskCreate()` alone | the task and its stack, from FreeRTOS's heap | the entry must not return: it ends with `vTaskDelete(NULL)`, and the idle task frees it |
+| CMSIS-RTOS2 | `osThreadNew()` with `osThreadDetached` | what the layer allocates; no `malloc()` | returning ends it on RTX and Zephyr's layer; on CMSIS-FreeRTOS the entry must not return: it ends with `osThreadExit()` |
+| POSIX threads | `PTHREAD_CREATE_DETACHED` | the entry and its argument in a small `malloc()` block, freed by the new thread before the entry runs; the stack from the system | returning ends it; the system frees its stack |
+| Win32 | `_beginthreadex()`, then `CloseHandle()` | the same small block; the stack reserved as above | returning ends it |
+
+- **The arguments are checked as `_create_heap` checks them:** `entry` is required, the
+  priority must be one the create would take, and `stack_bytes` follows `_create_heap`'s rules
+  (0 is the default size on CMSIS-RTOS2, POSIX threads and Win32; on FreeRTOS it gives
+  `false`).
+- **FreeRTOS:** the words of the stack must fit `configSTACK_DEPTH_TYPE`, the type of
+  `xTaskCreate()`'s depth (16 bits by default before V11, `StackType_t` from V11); a larger
+  stack gives `false` rather than one silently cut short. It needs only
+  `configSUPPORT_DYNAMIC_ALLOCATION 1`, not the switches OpenRTOSAL's own threads need, and
+  isn't declared with the MPU wrappers.
+- **CMSIS-RTOS2:** it is there with `RTOSAL_CMSIS_NO_THREADS` too, since it needs only
+  `osThreadNew()`. It needs the kernel initialized (`rtosal_cmsis_scheduler_init()`). On
+  Zephyr's layer its control block and stack come from the layer's fixed sets
+  (`CONFIG_CMSIS_V2_THREAD_MAX_COUNT` and `CONFIG_CMSIS_V2_THREAD_DYNAMIC_MAX_COUNT`, whose
+  default is 0), which never take one back: that many over the program's life.
+- **`thread_self()` is NULL in it,** and so thread flags aren't available to it.
 
 ## Priorities
 
@@ -320,7 +357,8 @@ their functions exist. Thread flags have macros of their own
   - **CMSIS-FreeRTOS without `osThreadSuspend()` and `osThreadResume()`**
     (`configUSE_OS2_THREAD_SUSPEND_RESUME 0`): the thread functions need them, so such a
     build defines `RTOSAL_CMSIS_NO_THREADS` for every file. No thread function or thread type
-    is then declared or compiled.
+    is then declared or compiled, but `rtosal_cmsis_thread_create_detached`, which needs only
+    `osThreadNew()`.
   - The adapter calls `osKernelGetState()` on every layer but Zephyr's: RTX and
     CMSIS-FreeRTOS have it, and any other layer must provide it.
 - **Zephyr:**
@@ -334,6 +372,9 @@ their functions exist. Thread flags have macros of their own
     (`CONFIG_HEAP_MEM_POOL_SIZE`).
 - **ThreadX, POSIX threads and Win32:** no settings; every function they have is always
   declared.
+- **Threads nobody joins:** `RTOSAL_<RTOS>_HAS_THREAD_DETACHED`, on FreeRTOS
+  `configSUPPORT_DYNAMIC_ALLOCATION 1` without the MPU wrappers, and 1 on CMSIS-RTOS2, POSIX
+  threads and Win32. ThreadX and Zephyr don't have them.
 
 ## Per RTOS
 
@@ -410,10 +451,10 @@ their functions exist. Thread flags have macros of their own
 - **Win32:** the thread is created suspended, its priority set, then resumed. `thread_self`
   uses a TLS index; if it can't be allocated, creates give NULL and `thread_self` NULL.
 
-## No sleep function
+## Sleep
 
-OpenRTOSAL has no sleep, on purpose: `rtosal_<rtos>_wait()` sleeps for a time and can also be
-woken early, which a poll loop needs. On FreeRTOS and CMSIS-RTOS2 it takes only the time
-(`rtosal_freertos_wait(ms)`); on the others it waits on a wake object
-(`rtosal_zephyr_wait(wake, ms)`): to sleep without being woken, give it a wake object that
+`rtosal_<rtos>_sleep_ms(ms)` (FreeRTOS, CMSIS-RTOS2, POSIX threads, Win32) sleeps at least
+`ms`, and nothing wakes it early ([TIME.md](TIME.md#sleep)). A poll loop that a library may
+wake early uses `rtosal_<rtos>_wait()` instead: it sleeps for a time and returns as soon as
+it is woken. On ThreadX and Zephyr, which have no sleep here, give the wait a wake object that
 nothing wakes.

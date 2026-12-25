@@ -42,7 +42,18 @@
  *     create refused.
  * F12 memory pools, static and heap: alloc to empty, NULL with no wait and after a timeout,
  *     every block aligned and in place, foreign and misaligned pointers refused, an alloc
- *     woken by a free, the _from_isr calls, the creation checks. */
+ *     woken by a free, the _from_isr calls, the creation checks.
+ * F13 threads nobody joins: they run with their argument, see self() NULL, and end with
+ *     vTaskDelete(NULL); a NULL entry, configMAX_PRIORITIES, a stack of 0 or of part of a
+ *     StackType_t refused; built with a 16-bit configSTACK_DEPTH_TYPE (the third build), a
+ *     stack of 65536 words is refused rather than cut short.
+ * F14 calloc and free: zeroed, 0 counts and sizes, products above 32 bits, free(NULL).
+ * F15 sleep: 0 calls nothing (run with the scheduler suspended, where vTaskDelay() would
+ *     assert); 50 ms takes at least 50 ticks.
+ * F16 the scheduler: not running in main() before the start, running in a task and while
+ *     suspended; a start from a task returns false at once; main() starts the scheduler
+ *     with rtosal_freertos_scheduler_start(), which returns false after
+ *     vTaskEndScheduler(). */
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -55,6 +66,10 @@
     !RTOSAL_FREERTOS_HAS_EVENT_FLAGS_FROM_ISR || !RTOSAL_FREERTOS_HAS_POOL_HEAP ||                \
     !RTOSAL_FREERTOS_HAS_TIME_MS64
 #error "This test needs timers, thread flags, event flags and pools: see FreeRTOSConfig.h"
+#endif
+#if !RTOSAL_FREERTOS_HAS_THREAD_DETACHED || !RTOSAL_FREERTOS_HAS_CALLOC ||                        \
+    !RTOSAL_FREERTOS_HAS_SLEEP || !RTOSAL_FREERTOS_HAS_SCHEDULER
+#error "This test needs detached threads, calloc, sleep and the scheduler: see FreeRTOSConfig.h"
 #endif
 
 #define ADDS 20000L
@@ -1684,6 +1699,123 @@ static void test_pools(void)
   CHECK(!rtosal_freertos_pool_delete_heap(NULL));
 }
 
+/* ---- F13-F16: threads nobody joins, calloc and free, sleep, the scheduler ----------------- */
+
+static int s_detached_arg;           /* its address is the detached threads' argument */
+static volatile int s_detached_runs; /* written by the detached threads, one at a time */
+static volatile int s_detached_bad;  /* runs that saw a wrong argument or a self() */
+
+static void entry_detached(void *arg) /* gives s_finished, then deletes itself: never returns */
+{
+  if ((arg != (void *)&s_detached_arg) || (rtosal_freertos_thread_self() != NULL))
+  {
+    s_detached_bad = s_detached_bad + 1;
+  }
+  s_detached_runs = s_detached_runs + 1;
+  (void)xSemaphoreGive(s_finished);
+  vTaskDelete(NULL);
+}
+
+static void test_detached(void)
+{
+  int i;
+  int made = 0;
+
+  /* Below the controller's priority they run once it waits; above it, inside the create. */
+  for (i = 0; i < 6; i++)
+  {
+    if (rtosal_freertos_thread_create_detached(STACK_BYTES, entry_detached, &s_detached_arg,
+                                               (UBaseType_t)(1 + (i % 2)), "detached"))
+    {
+      made++;
+      CHECK(xSemaphoreTake(s_finished, pdMS_TO_TICKS(5000)) == pdTRUE);
+    }
+  }
+  CHECK(made == 6);
+  CHECK(s_detached_runs == 6);
+  CHECK(s_detached_bad == 0);
+  CHECK(!rtosal_freertos_thread_create_detached(STACK_BYTES, NULL, NULL, 1U, "z"));
+  CHECK(!rtosal_freertos_thread_create_detached(STACK_BYTES, entry_detached, &s_detached_arg,
+                                                configMAX_PRIORITIES, "z"));
+  CHECK(!rtosal_freertos_thread_create_detached(0U, entry_detached, &s_detached_arg, 1U, "z"));
+  CHECK(!rtosal_freertos_thread_create_detached(STACK_BYTES - 1U, entry_detached,
+                                                &s_detached_arg, 1U, "z"));
+  if (sizeof(configSTACK_DEPTH_TYPE) == 2U)
+  {
+    /* 65536 words don't fit a 16-bit depth: refused, not cut short to 0. */
+    CHECK(!rtosal_freertos_thread_create_detached(65536U * (uint32_t)sizeof(StackType_t),
+                                                  entry_detached, &s_detached_arg, 1U, "z"));
+    printf("F13 16-bit configSTACK_DEPTH_TYPE: a stack of 65536 words refused\n");
+  }
+  CHECK(s_detached_runs == 6);
+  printf("F13 threads nobody joins: %d ran and deleted themselves\n", s_detached_runs);
+}
+
+static void test_calloc(void)
+{
+  int round;
+  uint32_t i;
+  bool zero;
+  uint8_t *p;
+
+  for (round = 0; round < 3; round++) /* later rounds likely get memory used before */
+  {
+    p = (uint8_t *)rtosal_freertos_calloc(100U, 40U);
+    CHECK(p != NULL);
+    if (p != NULL)
+    {
+      zero = true;
+      for (i = 0U; i < 4000U; i++)
+      {
+        zero = zero && (p[i] == 0U);
+      }
+      CHECK(zero);
+      (void)memset(p, 0xA5, 4000U);
+      rtosal_freertos_free(p);
+    }
+  }
+  CHECK(rtosal_freertos_calloc(0U, 8U) == NULL);
+  CHECK(rtosal_freertos_calloc(8U, 0U) == NULL);
+  CHECK(rtosal_freertos_calloc(0x10000U, 0x10000U) == NULL);       /* 2^32: above 32 bits */
+  CHECK(rtosal_freertos_calloc(0xFFFFFFFFU, 0xFFFFFFFFU) == NULL); /* (2^32 - 1)^2 */
+  rtosal_freertos_free(NULL);
+  printf("F14 calloc and free\n");
+}
+
+static void test_sleep(void)
+{
+  TickType_t t0;
+  TickType_t took;
+
+  /* With the scheduler suspended the tick count can't move, and vTaskDelay() would trip
+   * configASSERT (assert() here): sleep_ms(0) must call nothing. */
+  vTaskSuspendAll();
+  t0 = xTaskGetTickCount();
+  rtosal_freertos_sleep_ms(0U);
+  took = xTaskGetTickCount() - t0;
+  (void)xTaskResumeAll();
+  CHECK(took == 0U);
+  t0 = xTaskGetTickCount();
+  rtosal_freertos_sleep_ms(50U);
+  took = xTaskGetTickCount() - t0;
+  CHECK(took >= pdMS_TO_TICKS(50));
+  CHECK(took < pdMS_TO_TICKS(1000));
+  printf("F15 sleep: 0 called nothing, 50 ms took %lu ticks\n", (unsigned long)took);
+}
+
+static void test_scheduler(void)
+{
+  bool while_suspended;
+
+  CHECK(rtosal_freertos_scheduler_running());
+  vTaskSuspendAll();
+  while_suspended = rtosal_freertos_scheduler_running();
+  (void)xTaskResumeAll();
+  CHECK(while_suspended);
+  CHECK(!rtosal_freertos_scheduler_start()); /* running already: false at once */
+  printf("F16 the scheduler: running in a task and while suspended; a start refused\n");
+}
+
 /* ---- The controller ----------------------------------------------------------------------- */
 
 static void controller(void *arg)
@@ -1736,6 +1868,10 @@ static void controller(void *arg)
   test_timers();       /* F10 */
   test_thread_flags(); /* F11 */
   test_pools();        /* F12 */
+  test_detached();     /* F13 */
+  test_calloc();       /* F14 */
+  test_sleep();        /* F15 */
+  test_scheduler();    /* F16 */
 
   vTaskEndScheduler();
   vTaskDelete(NULL);
@@ -1748,6 +1884,7 @@ int main(void)
              ? ", INCLUDE_xSemaphoreGetMutexHolder 1"
              : "");
   CHECK(rtosal_freertos_wake_self() == NULL); /* F01 */
+  CHECK(!rtosal_freertos_scheduler_running()); /* F16, before the start */
   s_gate = xSemaphoreCreateBinaryStatic(&s_gate_buf);
   s_finished = xSemaphoreCreateCountingStatic(8U, 0U, &s_finished_buf);
   CHECK((s_gate != NULL) && (s_finished != NULL));
@@ -1764,7 +1901,9 @@ int main(void)
   CHECK(s_pre_state.ran == 0);
 
   (void)xTaskCreate(controller, "ctrl", configMINIMAL_STACK_SIZE, NULL, 1, NULL);
-  vTaskStartScheduler();
+  /* F16: the start returns only after the controller's vTaskEndScheduler(), with false */
+  CHECK(!rtosal_freertos_scheduler_start());
+  CHECK(!rtosal_freertos_scheduler_running());
   printf("%d checks, %d failures\n", s_checks, s_failures);
   return (s_failures == 0) ? 0 : 1;
 }

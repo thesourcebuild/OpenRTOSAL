@@ -14,6 +14,7 @@ call that waits the same timeout rules. This file covers both. Back to the
 | `rtosal_<rtos>_time_ms()` | reads the clock | milliseconds from an arbitrary origin, wrapping modulo 2^32 (`uint32_t`) |
 | `rtosal_<rtos>_time_ms64()` | the same count without the wrap, where the RTOS keeps one ([Per RTOS](#per-rtos)) | milliseconds from the same origin (`uint64_t`) |
 | `rtosal_<rtos>_time_ms_from_isr()` | `time_ms` from an interrupt, on the RTOS adapters | as `time_ms` |
+| `rtosal_<rtos>_sleep_ms(ms)` | sleeps at least `ms`, on FreeRTOS, CMSIS-RTOS2, POSIX threads and Win32 ([below](#sleep)) | nothing |
 
 Where both exist, `time_ms()` is the low 32 bits of `time_ms64()`.
 
@@ -209,11 +210,14 @@ Other points per RTOS:
   that check, and such a call is then undefined. Under `TX_NO_TIMER` finite waits don't expire
   ([above](#threadx-without-a-timer-tx_no_timer)).
 - **POSIX threads:** deadlines are on `CLOCK_MONOTONIC`. macOS has no
-  `pthread_condattr_setclock()`, so there each wait converts its monotonic deadline to
-  `CLOCK_REALTIME` and waits again if the wall clock stepped forward: a wait never ends early,
-  but a step backward can make one late.
-- **Win32:** deadlines are against `GetTickCount64()`, whose ticks are about 15.6 ms, so a wait
-  can end up to a tick early or late. (`time_ms` and the timers use the performance counter.)
+  `pthread_condattr_setclock()`, so there each wait is a relative one
+  (`pthread_cond_timedwait_relative_np()`) for the time left on `CLOCK_MONOTONIC`, and waits
+  again if it ends before the deadline: a step of the wall clock, either way, moves nothing.
+- **Win32:** deadlines are on the performance counter, the clock of `time_ms`, in
+  microseconds: a wait that Windows ends a little early (its timer ticks every 15.6 ms or so)
+  waits again for the rest, so it never ends before its time, and may end up to a timer tick
+  late. `rtosal_win32_wait()`, the wake's wait, is the exception: it is one
+  `WaitForSingleObject()` ([docs/win32.md](docs/win32.md#the-lock-the-wake-and-the-wait)).
 
 ### The wait of the three functions
 
@@ -232,3 +236,23 @@ now"):
 The same holds on every adapter: `rtosal_cmsis_wait(lib_poll())`,
 `rtosal_zephyr_wait(wake, lib_poll())` and the others sleep a tick (or a millisecond) on 0,
 while a `queue_receive` with 0 doesn't block at all.
+
+## Sleep
+
+`rtosal_<rtos>_sleep_ms(ms)` sleeps at least `ms`, from a thread (never an interrupt), and
+nothing wakes it early: for a poll loop that a library may wake, use the wait above. It exists
+on FreeRTOS, CMSIS-RTOS2, POSIX threads and Win32, with the gate `RTOSAL_<RTOS>_HAS_SLEEP`
+(on FreeRTOS `INCLUDE_vTaskDelay 1`; 1 elsewhere). ThreadX and Zephyr don't have it.
+
+- **0 doesn't wait:** it calls nothing, so it doesn't even yield.
+- **Any other value** is rounded up to ticks as the timed waits are, at least one, so a tick
+  count measures at least `ms` (a wait counted in ticks may still be up to one tick shorter in
+  real time, as above). The hosts sleep in their own clock's units.
+- **`0xFFFFFFFF` (`RTOSAL_WAIT_FOREVER`) asks for the longest delay the RTOS has:**
+
+| RTOS | The call | `0xFFFFFFFF` |
+|---|---|---|
+| FreeRTOS | `vTaskDelay()` | `portMAX_DELAY` ticks: a long finite delay (`vTaskDelay()` has no "forever") |
+| CMSIS-RTOS2 | `osDelay()` | `osWaitForever`: forever on RTX; on CMSIS-FreeRTOS `portMAX_DELAY` ticks; on Zephyr's layer forever with 32-bit timeouts, `0xFFFFFFFF` ticks with 64-bit ones |
+| POSIX threads | `nanosleep()`, again for the rest after a signal (`EINTR`) | `0xFFFFFFFF` ms, about 49.7 days |
+| Win32 | `Sleep()`, again until the performance counter has passed the time (`Sleep()` may end a little early) | `Sleep(INFINITE)`: forever |
