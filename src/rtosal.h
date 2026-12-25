@@ -4,9 +4,9 @@
  *        thread entry and timer callback types, and the flag-wait modes.
  *
  * Every adapter (rtosal_<rtos>.h) gives a library's lock, wake and wait hooks with one shape
- * (README.md) and, where its RTOS allows, mutexes, semaphores, queues, threads, time, event
- * flags, thread flags, timers and memory pools; a function its configuration can't support
- * isn't declared. Shared rules: the topic docs; each RTOS's details: docs/<rtos>.md.
+ * (README.md) and, where its RTOS allows, mutexes, semaphores, queues, threads, time, sleep,
+ * event and thread flags, timers, memory pools, calloc, free and the scheduler's start; one its
+ * configuration can't support isn't declared. Rules: topic docs; details: docs/<rtos>.md.
  *
  * SPDX-License-Identifier: MIT
  */
@@ -18,9 +18,9 @@
 #include <stdint.h>
 
 #define RTOSAL_VERSION_MAJOR 0
-#define RTOSAL_VERSION_MINOR 4
+#define RTOSAL_VERSION_MINOR 6
 #define RTOSAL_VERSION_PATCH 0
-#define RTOSAL_VERSION "0.4.0"
+#define RTOSAL_VERSION "0.6.0"
 
 /** Timeout for calls that wait (not rtosal_<rtos>_wait()): return at once. */
 #define RTOSAL_NO_WAIT 0U
@@ -49,7 +49,8 @@ typedef bool (*rtosal_lock_fn_t)(void *arg, bool take);
 /** A wake hook: wakes the task that waits; returns at once and never waits. */
 typedef void (*rtosal_wake_fn_t)(void *arg);
 
-/** A thread's entry: runs with the @p arg given at creation; returning ends the thread. */
+/** A thread's entry: runs with the @p arg given at creation; returning ends the thread (not in
+ *  a detached thread on FreeRTOS or CMSIS-FreeRTOS, which must not return: THREADS.md). */
 typedef void (*rtosal_thread_fn_t)(void *arg);
 
 /** A timer's callback, with the @p arg given at creation; where it runs: TIMERS.md. A wake

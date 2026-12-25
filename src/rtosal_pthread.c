@@ -9,6 +9,9 @@
 #define _POSIX_C_SOURCE 200809L /* clock_gettime(), pthread_condattr_setclock(),
                                    pthread_attr_setstack() in C99 */
 #endif
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE 1 /* pthread_cond_timedwait_relative_np(), which _POSIX_C_SOURCE hides */
+#endif
 
 #include <errno.h>
 #include <sched.h>
@@ -17,9 +20,9 @@
 #include <time.h>
 #include "rtosal_pthread.h"
 
-#if defined(__APPLE__)
-#define RTOSAL_PTHREAD_CLOCK CLOCK_REALTIME /* no pthread_condattr_setclock() */
-#else
+/* macOS has no pthread_condattr_setclock(): its timed waits are relative ones
+ * (pthread_cond_timedwait_relative_np()), which the wall clock doesn't move. */
+#if !defined(__APPLE__)
 #define RTOSAL_PTHREAD_CLOCK CLOCK_MONOTONIC
 #endif
 
@@ -59,7 +62,8 @@ static bool has_magic(const void *object, uint32_t magic)
   return match;
 }
 
-/* A condition variable whose timed waits run on RTOSAL_PTHREAD_CLOCK. */
+/* A condition variable whose timed waits run on RTOSAL_PTHREAD_CLOCK (macOS: relative waits,
+ * timed_wait()). */
 static bool cond_init(pthread_cond_t *cond)
 {
   pthread_condattr_t attr;
@@ -140,31 +144,32 @@ static bool deadline_after(uint32_t ms, uint64_t *deadline_ns)
   return ready;
 }
 
-/* One timed wait on @p cond, until @p deadline_ns on CLOCK_MONOTONIC. macOS's condition
- * variables run on CLOCK_REALTIME: the time left is added to it at each wait, and a timeout
- * before the deadline (the wall clock stepped forward) counts as a wake-up, so the caller
+/* One timed wait on @p cond, until @p deadline_ns on CLOCK_MONOTONIC. On macOS, whose
+ * condition variables can't take that clock, a relative wait for the time left (which no
+ * wall-clock step moves); a timeout before the deadline counts as a wake-up, so the caller
  * checks its state and waits again for the rest. */
 static int timed_wait(pthread_cond_t *cond, pthread_mutex_t *mutex, uint64_t deadline_ns)
 {
-  struct timespec at;
   int rc = EINVAL;
 #if defined(__APPLE__)
+  struct timespec left_ts;
   uint64_t now = 0U;
 
-  if (mono_now_ns(&now) && (clock_gettime(CLOCK_REALTIME, &at) == 0))
+  if (mono_now_ns(&now))
   {
     uint64_t left = (deadline_ns > now) ? (deadline_ns - now) : 0U;
-    uint64_t nsec = (uint64_t)at.tv_nsec + (left % 1000000000U);
 
-    at.tv_sec += (time_t)(left / 1000000000U) + (time_t)(nsec / 1000000000U);
-    at.tv_nsec = (long)(nsec % 1000000000U);
-    rc = pthread_cond_timedwait(cond, mutex, &at);
+    left_ts.tv_sec = (time_t)(left / 1000000000U);
+    left_ts.tv_nsec = (long)(left % 1000000000U);
+    rc = pthread_cond_timedwait_relative_np(cond, mutex, &left_ts);
     if ((rc == ETIMEDOUT) && mono_now_ns(&now) && (now < deadline_ns))
     {
-      rc = 0; /* early: the wall clock jumped */
+      rc = 0; /* early by CLOCK_MONOTONIC: wait again for the rest */
     }
   }
 #else
+  struct timespec at;
+
   at.tv_sec = (time_t)(deadline_ns / 1000000000U);
   at.tv_nsec = (long)(deadline_ns % 1000000000U);
   rc = pthread_cond_timedwait(cond, mutex, &at);
@@ -999,8 +1004,10 @@ static void *thread_start(void *arg)
   return NULL;
 }
 
-/* The attributes: the creator's policy at @p priority, explicitly; the stack in @p stack,
- * or (NULL) from the system, @p stack_bytes 0 its default size. */
+/* The attributes: the creator's scheduling, inherited when @p priority is its own (glibc
+ * can't set some policies explicitly, such as SCHED_BATCH and SCHED_IDLE), else its policy at
+ * @p priority, explicitly; the stack in @p stack, or (NULL) from the system, @p stack_bytes 0
+ * its default size. */
 static bool thread_attr_set(pthread_attr_t *attr, void *stack, uint32_t stack_bytes,
                             int priority)
 {
@@ -1009,13 +1016,23 @@ static bool thread_attr_set(pthread_attr_t *attr, void *stack, uint32_t stack_by
   bool set = false;
 
   (void)memset(&param, 0, sizeof(param));
-  if ((pthread_getschedparam(pthread_self(), &policy, &param) == 0) &&
-      priority_in_range(policy, priority))
+  if (pthread_getschedparam(pthread_self(), &policy, &param) == 0)
   {
-    param.sched_priority = priority;
-    set = (pthread_attr_setinheritsched(attr, PTHREAD_EXPLICIT_SCHED) == 0) &&
-          (pthread_attr_setschedpolicy(attr, policy) == 0) &&
-          (pthread_attr_setschedparam(attr, &param) == 0);
+    if (priority == param.sched_priority)
+    {
+      set = (pthread_attr_setinheritsched(attr, PTHREAD_INHERIT_SCHED) == 0);
+    }
+    else if (priority_in_range(policy, priority))
+    {
+      param.sched_priority = priority;
+      set = (pthread_attr_setinheritsched(attr, PTHREAD_EXPLICIT_SCHED) == 0) &&
+            (pthread_attr_setschedpolicy(attr, policy) == 0) &&
+            (pthread_attr_setschedparam(attr, &param) == 0);
+    }
+    else
+    {
+      /* a priority the caller's policy hasn't */
+    }
     if (set && (stack != NULL))
     {
       set = (pthread_attr_setstack(attr, stack, (size_t)stack_bytes) == 0);
@@ -1200,6 +1217,99 @@ bool rtosal_pthread_thread_set_priority(rtosal_pthread_thread_t *thread, int pri
   }
 
   return done;
+}
+
+/* What a thread nobody joins starts with: its entry and argument, in a small block from
+ * malloc() that the new thread frees before running the entry. */
+typedef struct
+{
+  rtosal_thread_fn_t entry;
+  void *arg;
+} rtosal_pthread_detached_t;
+
+static void *detached_start(void *arg)
+{
+  rtosal_pthread_detached_t start = *(const rtosal_pthread_detached_t *)arg;
+
+  free(arg);
+  start.entry(start.arg);
+
+  return NULL;
+}
+
+bool rtosal_pthread_thread_create_detached(uint32_t stack_bytes, rtosal_thread_fn_t entry,
+                                           void *arg, int priority, const char *name)
+{
+  rtosal_pthread_detached_t *start;
+  pthread_attr_t attr;
+  pthread_t id;
+  bool started = false;
+
+  (void)name; /* POSIX keeps no name */
+  if (entry != NULL)
+  {
+    start = (rtosal_pthread_detached_t *)malloc(sizeof(*start));
+    if (start != NULL)
+    {
+      start->entry = entry;
+      start->arg = arg;
+      if (pthread_attr_init(&attr) == 0)
+      {
+        if (thread_attr_set(&attr, NULL, stack_bytes, priority) &&
+            (pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED) == 0))
+        {
+          started = (pthread_create(&id, &attr, detached_start, start) == 0);
+        }
+        (void)pthread_attr_destroy(&attr);
+      }
+      if (!started)
+      {
+        free(start); /* no thread has it */
+      }
+    }
+  }
+
+  return started;
+}
+
+/* ------------------------------------------------------------------------------------- */
+/*  calloc, free and sleep                                                                */
+/* ------------------------------------------------------------------------------------- */
+
+void *rtosal_pthread_calloc(uint32_t count, uint32_t size)
+{
+  uint64_t bytes = (uint64_t)count * (uint64_t)size; /* at most (2^32 - 1)^2: no overflow */
+  void *p = NULL;
+
+  /* Above 32 bits (or size_t) is refused here: the system's allocator never sees it. */
+  if ((bytes != 0U) && (bytes <= (uint64_t)UINT32_MAX) && ((uint64_t)(size_t)bytes == bytes))
+  {
+    p = calloc((size_t)count, (size_t)size);
+  }
+
+  return p;
+}
+
+void rtosal_pthread_free(void *p)
+{
+  free(p); /* free(NULL) does nothing */
+}
+
+void rtosal_pthread_sleep_ms(uint32_t ms)
+{
+  struct timespec want;
+  struct timespec left;
+
+  if (ms != 0U)
+  {
+    want.tv_sec = (time_t)(ms / 1000U);
+    want.tv_nsec = (long)(ms % 1000U) * 1000000L;
+    /* A signal ends nanosleep() early: sleep on for what is left. */
+    while ((nanosleep(&want, &left) != 0) && (errno == EINTR))
+    {
+      want = left;
+    }
+  }
 }
 
 /* ------------------------------------------------------------------------------------- */
@@ -1444,35 +1554,6 @@ uint32_t rtosal_pthread_thread_flags_get(void)
 /*  Timers: a thread per timer, waiting for its deadline on a condition variable        */
 /* ------------------------------------------------------------------------------------- */
 
-/* The absolute time of @p deadline_ms (rtosal_pthread_time_ms64()'s clock) on the condition
- * variables' clock. macOS's is CLOCK_REALTIME: the time left is added to it, at each wait. */
-static bool timer_deadline_at(uint64_t deadline_ms, struct timespec *at)
-{
-#if defined(__APPLE__)
-  uint64_t now = rtosal_pthread_time_ms64();
-  uint64_t left = (deadline_ms > now) ? (deadline_ms - now) : 0U;
-  bool ready = (clock_gettime(CLOCK_REALTIME, at) == 0);
-
-  if (ready)
-  {
-    at->tv_sec += (time_t)(left / 1000U);
-    at->tv_nsec += (long)(left % 1000U) * 1000000L;
-    if (at->tv_nsec >= 1000000000L)
-    {
-      at->tv_sec += 1;
-      at->tv_nsec -= 1000000000L;
-    }
-  }
-#else
-  bool ready = true;
-
-  at->tv_sec = (time_t)(deadline_ms / 1000U);
-  at->tv_nsec = (long)(deadline_ms % 1000U) * 1000000L;
-#endif
-
-  return ready;
-}
-
 /* True when the caller is the timer's own thread (its callback). */
 static bool timer_is_own_thread(const rtosal_pthread_timer_t *timer)
 {
@@ -1510,18 +1591,16 @@ static bool timer_call(rtosal_pthread_timer_t *timer)
 }
 
 /* With the lock held: wait until the deadline while running, else until a change. False on
- * an error (the timer's thread then ends). */
+ * an error (the timer's thread then ends). The deadline is on rtosal_pthread_time_ms64()'s
+ * clock, CLOCK_MONOTONIC; timed_wait() waits for it there (a relative wait on macOS, where a
+ * wake-up before it just loops in timer_main()). */
 static bool timer_sleep(rtosal_pthread_timer_t *timer)
 {
   int rc;
 
   if (timer->state == RTOSAL_PTHREAD_TIMER_RUNNING)
   {
-    struct timespec at;
-
-    rc = timer_deadline_at(timer->next_deadline, &at) ?
-             pthread_cond_timedwait(&timer->cond, &timer->lock, &at) :
-             EINVAL;
+    rc = timed_wait(&timer->cond, &timer->lock, timer->next_deadline * 1000000U);
   }
   else
   {

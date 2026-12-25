@@ -57,6 +57,17 @@ static portMUX_TYPE s_mux = portMUX_INITIALIZER_UNLOCKED;
 #define RTOSAL_FREERTOS_SIZE_LIMIT ((uint64_t)UINT32_MAX)
 #endif
 
+/* The yield at the end of a _from_isr call. FreeRTOS's Windows port (MSVC-MingW) defines
+ * portYIELD_FROM_ISR(x) as "return x", for its simulated interrupt handlers, which return
+ * whether to switch: here that would return from the caller (with the wrong value, or none
+ * from a void function). That port's tasks are Windows threads with no interrupt to yield
+ * from, so the yield is dropped there. */
+#if defined(_WIN32)
+#define RTOSAL_FREERTOS_YIELD_FROM_ISR(woken) ((void)(woken))
+#else
+#define RTOSAL_FREERTOS_YIELD_FROM_ISR(woken) portYIELD_FROM_ISR(woken)
+#endif
+
 /* The unlock checks the holder where FreeRTOS can tell: semphr.h defines
  * xSemaphoreGetMutexHolder() only with both switches. */
 #if (configUSE_MUTEXES == 1) && defined(INCLUDE_xSemaphoreGetMutexHolder) &&                    \
@@ -151,7 +162,7 @@ void rtosal_freertos_wake_from_isr(void *task)
   if (task != NULL)
   {
     vTaskNotifyGiveIndexedFromISR((TaskHandle_t)task, RTOSAL_FREERTOS_NOTIFY_INDEX, &woken);
-    portYIELD_FROM_ISR(woken);
+    RTOSAL_FREERTOS_YIELD_FROM_ISR(woken);
   }
 }
 
@@ -432,7 +443,7 @@ bool rtosal_freertos_semaphore_give_from_isr(SemaphoreHandle_t semaphore)
   if (semaphore != NULL)
   {
     given = (xSemaphoreGiveFromISR(semaphore, &woken) == pdTRUE);
-    portYIELD_FROM_ISR(woken);
+    RTOSAL_FREERTOS_YIELD_FROM_ISR(woken);
   }
 
   return given;
@@ -561,7 +572,7 @@ bool rtosal_freertos_queue_send_from_isr(QueueHandle_t queue, const void *item)
   if ((queue != NULL) && (item != NULL))
   {
     sent = (xQueueSendFromISR(queue, item, &woken) == pdPASS);
-    portYIELD_FROM_ISR(woken);
+    RTOSAL_FREERTOS_YIELD_FROM_ISR(woken);
   }
 
   return sent;
@@ -643,9 +654,29 @@ void rtosal_freertos_queue_wake_from_isr(void *arg)
   if ((wake != NULL) && (wake->queue != NULL) && (wake->item != NULL))
   {
     (void)xQueueSendFromISR(wake->queue, wake->item, &woken); /* full: as above */
-    portYIELD_FROM_ISR(woken);
+    RTOSAL_FREERTOS_YIELD_FROM_ISR(woken);
   }
 }
+
+/* ---- The scheduler ------------------------------------------------------------------------ */
+
+#if RTOSAL_FREERTOS_HAS_SCHEDULER
+bool rtosal_freertos_scheduler_running(void)
+{
+  /* taskSCHEDULER_RUNNING or taskSCHEDULER_SUSPENDED: started. */
+  return xTaskGetSchedulerState() != taskSCHEDULER_NOT_STARTED;
+}
+
+bool rtosal_freertos_scheduler_start(void)
+{
+  if (!rtosal_freertos_scheduler_running())
+  {
+    vTaskStartScheduler(); /* returns only if it couldn't start, or after vTaskEndScheduler() */
+  }
+
+  return false;
+}
+#endif
 
 /* ---- The current task --------------------------------------------------------------------- */
 
@@ -655,8 +686,8 @@ TaskHandle_t rtosal_freertos_wake_self(void)
   TaskHandle_t self = NULL;
   bool started = true;
 
-#if (INCLUDE_xTaskGetSchedulerState == 1) || (configUSE_TIMERS == 1)
-  started = (xTaskGetSchedulerState() != taskSCHEDULER_NOT_STARTED);
+#if RTOSAL_FREERTOS_HAS_SCHEDULER
+  started = rtosal_freertos_scheduler_running();
 #endif
   if (started)
   {
@@ -669,6 +700,15 @@ TaskHandle_t rtosal_freertos_wake_self(void)
 
 /* ---- Threads ------------------------------------------------------------------------------ */
 
+#if RTOSAL_FREERTOS_HAS_THREAD_STATIC || RTOSAL_FREERTOS_HAS_THREAD_DETACHED
+/* What every create checks besides the memory: an entry, and a priority FreeRTOS takes
+ * without its assert. */
+static bool rtosal_freertos_thread_fits(rtosal_thread_fn_t entry, UBaseType_t priority)
+{
+  return (entry != NULL) && (priority < (UBaseType_t)configMAX_PRIORITIES);
+}
+#endif
+
 #if RTOSAL_FREERTOS_HAS_THREAD
 
 /* Every thread OpenRTOSAL created and hasn't deleted, for self(). */
@@ -680,10 +720,11 @@ static TaskHandle_t rtosal_freertos_task(rtosal_freertos_thread_t *thread)
   return (TaskHandle_t)(void *)&thread->tcb;
 }
 
-/* Whether the scheduler has started (join, delete and set_priority refuse before). */
+/* Whether the scheduler has started (join, delete and set_priority refuse before); threads
+ * need the same switches as the scheduler functions. */
 static bool rtosal_freertos_started(void)
 {
-  return xTaskGetSchedulerState() != taskSCHEDULER_NOT_STARTED;
+  return rtosal_freertos_scheduler_running();
 }
 
 bool rtosal_freertos_thread_join(rtosal_freertos_thread_t *thread)
@@ -795,13 +836,6 @@ static rtosal_freertos_depth_t rtosal_freertos_depth(uint32_t stack_bytes)
   }
 
   return depth;
-}
-
-/* What every create checks besides the memory: an entry, and a priority FreeRTOS takes
- * without its assert. */
-static bool rtosal_freertos_thread_fits(rtosal_thread_fn_t entry, UBaseType_t priority)
-{
-  return (entry != NULL) && (priority < (UBaseType_t)configMAX_PRIORITIES);
 }
 
 /* Unlink a record from the live list: true if it was there. */
@@ -1025,6 +1059,99 @@ bool rtosal_freertos_thread_delete_heap(rtosal_freertos_thread_t *thread)
 #endif /* RTOSAL_FREERTOS_HAS_THREAD_HEAP */
 
 #endif /* RTOSAL_FREERTOS_HAS_THREAD */
+
+/* ---- Threads nobody joins ----------------------------------------------------------------- */
+
+#if RTOSAL_FREERTOS_HAS_THREAD_DETACHED
+
+/* The stack as xTaskCreate() takes it: in StackType_t, as configSTACK_DEPTH_TYPE (16 bits by
+ * default before V11, StackType_t from V11). 0 when stack_bytes is 0, isn't a whole number of
+ * StackType_t, or holds more words than that type: FreeRTOS would cut it short silently. */
+static configSTACK_DEPTH_TYPE rtosal_freertos_detached_depth(uint32_t stack_bytes)
+{
+  uint32_t words = stack_bytes / (uint32_t)sizeof(StackType_t);
+  configSTACK_DEPTH_TYPE depth = 0U;
+  bool fits = (stack_bytes != 0U) && ((stack_bytes % (uint32_t)sizeof(StackType_t)) == 0U) &&
+              (((uint32_t)(configSTACK_DEPTH_TYPE)words) == words);
+
+#if (SIZE_MAX < UINT32_MAX)
+  /* FreeRTOS allocates the stack's bytes as a size_t. */
+  fits = fits && ((uint64_t)stack_bytes <= RTOSAL_FREERTOS_SIZE_LIMIT);
+#endif
+  if (fits)
+  {
+    depth = (configSTACK_DEPTH_TYPE)words;
+  }
+
+  return depth;
+}
+
+bool rtosal_freertos_thread_create_detached(uint32_t stack_bytes, rtosal_thread_fn_t entry,
+                                            void *arg, UBaseType_t priority, const char *name)
+{
+  configSTACK_DEPTH_TYPE depth = rtosal_freertos_detached_depth(stack_bytes);
+  bool started = false;
+
+  /* No record and no start function: the task runs entry itself, so entry must not return.
+   * self() finds no record for it, and gives NULL. */
+  if ((depth != 0U) && rtosal_freertos_thread_fits(entry, priority))
+  {
+    started = (xTaskCreate(entry, name, depth, arg, priority, NULL) == pdPASS);
+  }
+
+  return started;
+}
+
+#endif /* RTOSAL_FREERTOS_HAS_THREAD_DETACHED */
+
+/* ---- calloc and free ---------------------------------------------------------------------- */
+
+#if RTOSAL_FREERTOS_HAS_CALLOC
+void *rtosal_freertos_calloc(uint32_t count, uint32_t size)
+{
+  uint64_t bytes = (uint64_t)count * (uint64_t)size; /* at most (2^32 - 1)^2: no overflow */
+  void *p = NULL;
+
+  if ((bytes != 0U) && (bytes <= RTOSAL_FREERTOS_SIZE_LIMIT))
+  {
+    p = pvPortMalloc((size_t)bytes);
+    if (p != NULL)
+    {
+      (void)memset(p, 0, (size_t)bytes);
+    }
+  }
+
+  return p;
+}
+
+void rtosal_freertos_free(void *p)
+{
+  if (p != NULL)
+  {
+    vPortFree(p);
+  }
+}
+#endif
+
+/* ---- Sleep -------------------------------------------------------------------------------- */
+
+#if RTOSAL_FREERTOS_HAS_SLEEP
+void rtosal_freertos_sleep_ms(uint32_t ms)
+{
+  if (ms == RTOSAL_WAIT_FOREVER)
+  {
+    vTaskDelay(portMAX_DELAY); /* the longest delay: portMAX_DELAY ticks, not "forever" */
+  }
+  else if (ms != 0U)
+  {
+    vTaskDelay(rtosal_freertos_ticks(ms)); /* rounded up, as the timed waits */
+  }
+  else
+  {
+    /* 0: no wait at all */
+  }
+}
+#endif
 
 /* ---- Time --------------------------------------------------------------------------------- */
 
@@ -1294,7 +1421,7 @@ bool rtosal_freertos_event_flags_set_from_isr(EventGroupHandle_t flags, uint32_t
   {
     /* Queued to the timer task, which sets the bits: pdFAIL when its queue is full. */
     done = (xEventGroupSetBitsFromISR(flags, (EventBits_t)bits, &woken) == pdPASS);
-    portYIELD_FROM_ISR(woken);
+    RTOSAL_FREERTOS_YIELD_FROM_ISR(woken);
   }
 
   return done;
@@ -1656,7 +1783,7 @@ bool rtosal_freertos_thread_flags_set_from_isr(rtosal_freertos_thread_t *thread,
   {
     done = (xTaskNotifyIndexedFromISR(rtosal_freertos_task(thread), RTOSAL_FREERTOS_FLAGS_INDEX,
                                       bits, eSetBits, &woken) == pdPASS);
-    portYIELD_FROM_ISR(woken);
+    RTOSAL_FREERTOS_YIELD_FROM_ISR(woken);
   }
 
   return done;
@@ -1985,7 +2112,7 @@ void *rtosal_freertos_pool_alloc_from_isr(rtosal_freertos_pool_t *pool)
     RTOSAL_FREERTOS_ISR_LOCK(saved);
     block = rtosal_freertos_pool_pop(pool);
     RTOSAL_FREERTOS_ISR_UNLOCK(saved);
-    portYIELD_FROM_ISR(woken);
+    RTOSAL_FREERTOS_YIELD_FROM_ISR(woken);
   }
 
   return block;
@@ -2003,7 +2130,7 @@ bool rtosal_freertos_pool_free_from_isr(rtosal_freertos_pool_t *pool, void *bloc
     rtosal_freertos_pool_push(pool, block);
     RTOSAL_FREERTOS_ISR_UNLOCK(saved);
     done = (xSemaphoreGiveFromISR(pool->sem, &woken) == pdTRUE);
-    portYIELD_FROM_ISR(woken);
+    RTOSAL_FREERTOS_YIELD_FROM_ISR(woken);
   }
 
   return done;

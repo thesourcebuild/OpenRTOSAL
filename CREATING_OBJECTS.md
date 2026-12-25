@@ -292,7 +292,8 @@ structures, or because the helper sets up something the other functions rely on:
   of its kind that the helpers set and the deletes clear, which every call checks first. So a
   raw `pthread_mutex_t` or `SRWLOCK` doesn't work as the lock ([MUTEXES.md](MUTEXES.md)).
 - **POSIX threads:** also the wake, `rtosal_pthread_wake_t`: its helper sets its condition
-  variable to the monotonic clock (on macOS, which can't, it stays on `CLOCK_REALTIME`).
+  variable to the monotonic clock (on macOS, which can't, it waits relatively instead:
+  [docs/posix.md](docs/posix.md#timeouts-and-the-clock)).
 - **ThreadX:** the semaphore and the queue: their records also hold the maximum and the item
   size.
 - **Every RTOS:** the threads, from the thread helpers: their records hold what the thread

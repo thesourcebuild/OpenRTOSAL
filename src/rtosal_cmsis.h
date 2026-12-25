@@ -1,8 +1,8 @@
 /**
  * @file rtosal_cmsis.h
  * @brief OpenRTOSAL on CMSIS-RTOS2 (CMSIS-RTX, CMSIS-FreeRTOS, Zephyr's layer, ...): lock,
- *        wake and wait; mutexes, semaphores, queues, threads, time, event flags, thread
- *        flags, timers and memory pools.
+ *        wake, wait; mutexes, semaphores, queues, threads (also detached), time, sleep, event
+ *        and thread flags, timers, memory pools, calloc and free, and the kernel's start.
  *
  * Build: CMake links rtosal_cmsis; elsewhere add rtosal_cmsis.c and src/ to the build (on
  * Zephyr's layer also ${ZEPHYR_BASE}/include/zephyr/portability). Build-wide definitions,
@@ -157,6 +157,18 @@
 #else
 #define RTOSAL_CMSIS_HAS_POOL_STATIC 0
 #endif
+
+/** A thread nobody joins (osThreadNew(), detached, no record): 1, also with
+ *  RTOSAL_CMSIS_NO_THREADS (it needs only osThreadNew()). */
+#define RTOSAL_CMSIS_HAS_THREAD_DETACHED 1
+
+/** calloc and free: with the memory pools (a pool of one block each; Zephyr's system heap on
+ *  Zephyr's layer). */
+#define RTOSAL_CMSIS_HAS_CALLOC RTOSAL_CMSIS_HAS_POOL
+
+/** Sleep (osDelay()) and the kernel's start and state: 1. */
+#define RTOSAL_CMSIS_HAS_SLEEP 1
+#define RTOSAL_CMSIS_HAS_SCHEDULER 1
 
 #ifdef __cplusplus
 extern "C" {
@@ -488,6 +500,11 @@ bool rtosal_cmsis_thread_suspend(rtosal_cmsis_thread_t *thread);
 bool rtosal_cmsis_thread_resume(rtosal_cmsis_thread_t *thread);
 #endif
 
+/** A thread nobody joins (osThreadNew(), detached, no record): true if it started. On
+ *  CMSIS-FreeRTOS @p entry must not return (docs/cmsis.md). Threads and start-up code. */
+bool rtosal_cmsis_thread_create_detached(uint32_t stack_bytes, rtosal_thread_fn_t entry,
+                                         void *arg, osPriority_t priority, const char *name);
+
 /* ---- Time ---- */
 
 /** Milliseconds from an arbitrary origin, wrapping modulo 2^32 (compare with unsigned
@@ -645,6 +662,33 @@ bool rtosal_cmsis_pool_free_from_isr(rtosal_cmsis_pool_t *pool, void *block);
 /** How many blocks are free now (0 for NULL). Threads only. */
 uint32_t rtosal_cmsis_pool_available(rtosal_cmsis_pool_t *pool);
 #endif
+
+/* ---- calloc, free, sleep and the kernel's start ---- */
+
+#if RTOSAL_CMSIS_HAS_CALLOC
+/** @p count items of @p size bytes from the kernel, zeroed, 8-byte aligned; NULL for 0, too
+ *  much (docs/cmsis.md) or no memory. Threads, and start-up code after scheduler_init. */
+void *rtosal_cmsis_calloc(uint32_t count, uint32_t size);
+
+/** Free memory from rtosal_cmsis_calloc(); NULL does nothing. Threads only. */
+void rtosal_cmsis_free(void *p);
+#endif
+
+/** Sleep @p ms, rounded up to ticks (osDelay()): 0 doesn't wait, 0xFFFFFFFF passes
+ *  osWaitForever (forever on RTX; the layer's longest delay elsewhere). Threads only. */
+void rtosal_cmsis_sleep_ms(uint32_t ms);
+
+/** Whether the kernel has started: true while running, locked or suspended; always true on
+ *  Zephyr's layer. Threads and start-up code. */
+bool rtosal_cmsis_scheduler_running(void);
+
+/** Initialize the kernel (osKernelInitialize()) while it is still inactive: true once it is
+ *  initialized (also when it was already, and always on Zephyr's layer). Start-up code. */
+bool rtosal_cmsis_scheduler_init(void);
+
+/** Start the kernel (osKernelStart()) when it isn't running yet. Returns only when it couldn't
+ *  start, or ran already (always on Zephyr's layer): false. Start-up code. */
+bool rtosal_cmsis_scheduler_start(void);
 
 #ifdef __cplusplus
 }

@@ -3,9 +3,12 @@
  * queue-size check (sizes the layers' 32-bit products would wrap give NULL before any CMSIS
  * call), time, event flags, timers, thread flags (in a thread OpenRTOSAL creates), and static
  * and heap memory pools; the other side of each wait is the system workqueue (a thread) or a
- * k_timer handler (an interrupt). Built three ways (tests/zephyr_cmsis/CMakeLists.txt): as
- * is, with RTOSAL_CMSIS_NO_THREADS, and with timeout32.conf, where the 32-bit-timeout checks
- * run too. Prints "N checks, 0 failures". */
+ * k_timer handler (an interrupt). Then threads nobody joins (also with
+ * RTOSAL_CMSIS_NO_THREADS), calloc and free (8-byte aligned, from the system heap), sleep and
+ * the kernel's state. Built four ways (tests/zephyr_cmsis/CMakeLists.txt): as is, with
+ * RTOSAL_CMSIS_NO_THREADS, with timeout32.conf, where the 32-bit-timeout checks run too, and
+ * without a system heap. Prints "N checks, 0 failures". */
+#include <string.h>
 #include <zephyr/kernel.h>
 #include <zephyr/sys/atomic.h>
 #include <zephyr/sys/printk.h>
@@ -234,6 +237,15 @@ static void link_every_function(void)
     (void)rtosal_cmsis_pool_delete_heap(rtosal_cmsis_pool_create_heap(8U, 2U));
   }
 #endif
+
+  (void)rtosal_cmsis_thread_create_detached(0U, on_timer, NULL, osPriorityNormal, "detached");
+#if RTOSAL_CMSIS_HAS_CALLOC
+  rtosal_cmsis_free(rtosal_cmsis_calloc(2U, 8U));
+#endif
+  rtosal_cmsis_sleep_ms(1U);
+  (void)rtosal_cmsis_scheduler_running();
+  (void)rtosal_cmsis_scheduler_init();
+  (void)rtosal_cmsis_scheduler_start();
 }
 
 /* ---- Queue sizes ---- */
@@ -844,6 +856,98 @@ static void test_timeout32(void)
 }
 #endif
 
+/* ---- Threads nobody joins, calloc and free, sleep, the kernel's state ---- */
+
+static atomic_t s_detached_runs;
+static atomic_t s_detached_bad;
+static struct k_sem s_detached_done;
+
+/* Returns: on Zephyr's layer that ends the thread. */
+static void detached_entry(void *arg)
+{
+  bool ok = (arg == (void *)&s_detached_runs);
+
+#if RTOSAL_CMSIS_HAS_THREAD
+  ok = ok && (rtosal_cmsis_thread_self() == NULL);
+#endif
+  if (!ok)
+  {
+    (void)atomic_inc(&s_detached_bad);
+  }
+  (void)atomic_inc(&s_detached_runs);
+  k_sem_give(&s_detached_done);
+}
+
+static void test_detached_calloc_sleep(void)
+{
+  uint32_t t0;
+  uint32_t took;
+  int i;
+
+  printk("Threads nobody joins, calloc and free, sleep, the kernel's state\n");
+  k_sem_init(&s_detached_done, 0U, 4U);
+  /* Two only: the layer's dynamic stacks and control blocks never come back (prj.conf). */
+  for (i = 0; i < 2; i++)
+  {
+    CHECK(rtosal_cmsis_thread_create_detached(0U, detached_entry, (void *)&s_detached_runs,
+                                              osPriorityNormal, "detached"));
+    CHECK(k_sem_take(&s_detached_done, K_MSEC(5000)) == 0);
+  }
+  CHECK(atomic_get(&s_detached_runs) == 2);
+  CHECK(atomic_get(&s_detached_bad) == 0);
+  CHECK(!rtosal_cmsis_thread_create_detached(0U, NULL, NULL, osPriorityNormal, "z"));
+  CHECK(!rtosal_cmsis_thread_create_detached(0U, detached_entry, NULL, osPriorityIdle, "z"));
+  CHECK(!rtosal_cmsis_thread_create_detached(0U, detached_entry, NULL, osPriorityISR, "z"));
+  CHECK(!rtosal_cmsis_thread_create_detached(
+      (uint32_t)CONFIG_CMSIS_V2_THREAD_DYNAMIC_STACK_SIZE + 1U, detached_entry, NULL,
+      osPriorityNormal, "z"));
+
+#if RTOSAL_CMSIS_HAS_CALLOC
+  {
+    uint8_t *p;
+    uint32_t round;
+    uint32_t j;
+    bool zero;
+
+    for (round = 0U; round < 3U; round++)
+    {
+      p = (uint8_t *)rtosal_cmsis_calloc(10U + round, 30U);
+      CHECK(p != NULL);
+      if (p != NULL)
+      {
+        CHECK(((uintptr_t)p & 7U) == 0U);
+        zero = true;
+        for (j = 0U; j < ((10U + round) * 30U); j++)
+        {
+          zero = zero && (p[j] == 0U);
+        }
+        CHECK(zero);
+        (void)memset(p, 0xA5, (10U + round) * 30U);
+        rtosal_cmsis_free(p);
+      }
+    }
+    CHECK(rtosal_cmsis_calloc(0U, 8U) == NULL);
+    CHECK(rtosal_cmsis_calloc(8U, 0U) == NULL);
+    CHECK(rtosal_cmsis_calloc(0x10000U, 0x10000U) == NULL);
+    rtosal_cmsis_free(NULL);
+  }
+#endif
+
+  t0 = rtosal_cmsis_time_ms();
+  rtosal_cmsis_sleep_ms(0U);
+  CHECK(since(t0) < 2U);
+  t0 = rtosal_cmsis_time_ms();
+  rtosal_cmsis_sleep_ms(50U);
+  took = since(t0);
+  CHECK(took >= 50U);
+  CHECK(took < 1000U);
+  printk("  sleep_ms(50) took %u ms\n", took);
+
+  CHECK(rtosal_cmsis_scheduler_running());
+  CHECK(rtosal_cmsis_scheduler_init());
+  CHECK(!rtosal_cmsis_scheduler_start());
+}
+
 int main(void)
 {
   printk("OpenRTOSAL Zephyr CMSIS-RTOS2 test (%s)\n", RTOSAL_VERSION);
@@ -871,6 +975,7 @@ int main(void)
 #if !defined(CONFIG_TIMEOUT_64BIT)
   test_timeout32();
 #endif
+  test_detached_calloc_sleep();
 
   printk("OPENRTOSAL ZEPHYR CMSIS: %d checks, %d failures\n", s_checks, s_failures);
   return 0;

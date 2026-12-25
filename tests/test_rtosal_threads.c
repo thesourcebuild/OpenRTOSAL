@@ -67,6 +67,17 @@
  *     alloc woken by a free; delete false while it waits, allowed with blocks out; a short or
  *     misaligned buffer, sizes 0 or too big give NULL.
  * R28 a wake adapter as a timer callback; the gate macros (checked when compiled).
+ * R29 threads nobody joins: 100 run with their argument, self() NULL and no thread flags in
+ *     them, and end leaving nothing behind (the sanitize build's leak check); one with a set
+ *     stack size; a NULL entry and a bad priority refused; on Linux, run under SCHED_BATCH,
+ *     a detached and a heap thread at the caller's own priority start (inherited).
+ * R30 calloc and free: zeroed (also memory used before), 0 counts and sizes, products above
+ *     32 bits, free(NULL).
+ * R31 sleep: 0 returns at once; 50 ms is never under 50 ms on time_ms64.
+ * R32 Win32: timeouts of the semaphore, the queue and event flags, and sleeps, are never
+ *     early on the performance counter, in microseconds; a 64 MiB stack is reserved, not
+ *     committed (detached and heap threads); a thread asked for a 16 KiB stack can still use
+ *     512 KiB of it (the reserve is never below the program's default).
  *
  * R01-R07 run on objects the helpers made; R01 runs a second time on a mutex from the heap.
  * Threads other than the main one never call CHECK: they record their checks under the
@@ -86,6 +97,7 @@
 
 #if defined(_WIN32)
 #include "rtosal_win32.h"
+#include <psapi.h> /* GetProcessMemoryInfo(), R32 */
 #else
 #include <limits.h>
 #include <pthread.h>
@@ -142,6 +154,10 @@
 #endif
 #if (HOST_EVENT_FLAGS_BITS != 0xFFFFFFFFU) || (HOST_THREAD_FLAGS_BITS != 0xFFFFFFFFU)
 #error "the host's usable flag bits"
+#endif
+#if (HOST_HAS(THREAD_DETACHED) != 1) || (HOST_HAS(CALLOC) != 1) || (HOST_HAS(SLEEP) != 1) ||  \
+    (HOST_HAS(SCHEDULER) != 0)
+#error "the host's detached-thread, calloc, sleep and scheduler gates"
 #endif
 
 /* ------------------------------------------------------------------------------------- */
@@ -2400,6 +2416,366 @@ static void test_R28_wake_as_timer_callback(void)
   }
 }
 
+/* ------------------------------------------------------------------------------------- */
+/*  R29: threads nobody joins                                                             */
+/* ------------------------------------------------------------------------------------- */
+
+#define DETACHED 100U
+
+static HOST(semaphore_t) *s_detached_done; /* given by each detached thread, last */
+static int s_detached_runs;                /* under the test's lock */
+static int s_detached_bad;                 /* runs that saw a wrong argument, a self or flags */
+
+static void detached_entry(void *arg)
+{
+  bool ok = (arg == (void *)&s_detached_runs) && (HOST(thread_self)() == NULL) &&
+            (HOST(thread_flags_get)() == 0U);
+
+  test_lock();
+  s_detached_runs++;
+  if (!ok)
+  {
+    s_detached_bad++;
+  }
+  test_unlock();
+  (void)HOST(semaphore_give)(s_detached_done);
+}
+
+/* Wait for @p count gives of s_detached_done: true if all came in time. */
+static bool detached_wait(uint32_t count)
+{
+  uint32_t i;
+  bool all = true;
+
+  for (i = 0U; (i < count) && all; i++)
+  {
+    all = HOST(semaphore_take)(s_detached_done, 5000U);
+  }
+
+  return all;
+}
+
+#if defined(__linux__)
+/* Under SCHED_BATCH, which glibc can't set explicitly, threads at the caller's own priority
+ * inherit its scheduling and start. */
+static void sched_batch_r29(void)
+{
+  struct sched_param param;
+  int policy = 0;
+  HOST(thread_t) *t;
+  thread_seen_t seen = s_blank_seen;
+
+  (void)memset(&param, 0, sizeof(param));
+  if ((pthread_getschedparam(pthread_self(), &policy, &param) == 0) && (policy == SCHED_OTHER))
+  {
+    param.sched_priority = 0;
+    if (pthread_setschedparam(pthread_self(), 3 /* SCHED_BATCH */, &param) == 0)
+    {
+      CHECK(HOST(thread_create_detached)(0U, detached_entry, &s_detached_runs, host_priority(),
+                                         "batch"));
+      CHECK(detached_wait(1U));
+      t = HOST(thread_create_heap)(0U, seeing_entry, &seen, host_priority(), "batch");
+      CHECK(t != NULL);
+      if (t != NULL)
+      {
+        CHECK(HOST(thread_join)(t));
+        CHECK(HOST(thread_delete_heap)(t));
+        CHECK(seen.runs == 1);
+      }
+      param.sched_priority = 0;
+      CHECK(pthread_setschedparam(pthread_self(), SCHED_OTHER, &param) == 0);
+    }
+    else
+    {
+      printf("  (SCHED_BATCH refused here: skipped)\n");
+    }
+  }
+}
+#endif
+
+static void test_R29_detached_threads(void)
+{
+  uint32_t i;
+  uint32_t made = 0U;
+
+  printf("R29 threads nobody joins\n");
+  s_detached_done = HOST(semaphore_create_heap)(DETACHED, 0U);
+  CHECK(s_detached_done != NULL);
+  if (s_detached_done == NULL)
+  {
+    return;
+  }
+  for (i = 0U; i < DETACHED; i++)
+  {
+    if (HOST(thread_create_detached)(0U, detached_entry, &s_detached_runs, host_priority(),
+                                     "detached"))
+    {
+      made++;
+    }
+  }
+  CHECK(made == DETACHED);
+  CHECK(detached_wait(made));
+  CHECK(HOST(thread_create_detached)(256U * 1024U, detached_entry, &s_detached_runs,
+                                     host_priority(), "sized"));
+  CHECK(detached_wait(1U));
+  CHECK(!HOST(thread_create_detached)(0U, NULL, NULL, host_priority(), "none"));
+  CHECK(!HOST(thread_create_detached)(0U, detached_entry, &s_detached_runs,
+                                      host_bad_priority(), "bad"));
+#if defined(__linux__)
+  sched_batch_r29();
+#endif
+  test_lock();
+  CHECK(s_detached_bad == 0);
+  CHECK(s_detached_runs >= (int)DETACHED + 1);
+  test_unlock();
+  host_sleep_ms(20U); /* the last threads return from their give */
+  CHECK(HOST(semaphore_delete_heap)(s_detached_done));
+}
+
+/* ------------------------------------------------------------------------------------- */
+/*  R30: calloc and free                                                                  */
+/* ------------------------------------------------------------------------------------- */
+
+/* Whether @p bytes bytes at @p p are all 0. */
+static bool all_zero(const uint8_t *p, size_t bytes)
+{
+  size_t i;
+  bool zero = true;
+
+  for (i = 0U; (i < bytes) && zero; i++)
+  {
+    zero = (p[i] == 0U);
+  }
+
+  return zero;
+}
+
+static void test_R30_calloc(void)
+{
+  int round;
+  uint8_t *p;
+
+  printf("R30 calloc and free\n");
+  for (round = 0; round < 3; round++) /* later rounds likely get memory used before */
+  {
+    p = (uint8_t *)HOST(calloc)(100U, 40U);
+    CHECK(p != NULL);
+    if (p != NULL)
+    {
+      CHECK(all_zero(p, 4000U));
+      (void)memset(p, 0xA5, 4000U);
+      HOST(free)(p);
+    }
+  }
+  CHECK(HOST(calloc)(0U, 8U) == NULL);
+  CHECK(HOST(calloc)(8U, 0U) == NULL);
+  CHECK(HOST(calloc)(0x10000U, 0x10000U) == NULL);       /* 2^32: above 32 bits */
+  CHECK(HOST(calloc)(0xFFFFFFFFU, 0xFFFFFFFFU) == NULL); /* (2^32 - 1)^2 */
+  HOST(free)(NULL);
+}
+
+/* ------------------------------------------------------------------------------------- */
+/*  R31: sleep                                                                            */
+/* ------------------------------------------------------------------------------------- */
+
+static void test_R31_sleep(void)
+{
+  uint64_t t0;
+  uint64_t took;
+
+  printf("R31 sleep\n");
+  t0 = HOST(time_ms64)();
+  HOST(sleep_ms)(0U);
+  took = HOST(time_ms64)() - t0;
+  CHECK(took < 50U); /* no wait (a generous bound for a busy machine) */
+  t0 = HOST(time_ms64)();
+  HOST(sleep_ms)(50U);
+  took = HOST(time_ms64)() - t0;
+  CHECK(took >= 50U);
+  CHECK(took < 1000U);
+  printf("  sleep_ms(50) took %lu ms\n", (unsigned long)took);
+}
+
+/* ------------------------------------------------------------------------------------- */
+/*  R32: Win32's waits on the performance counter, and its stacks                         */
+/* ------------------------------------------------------------------------------------- */
+
+#if defined(_WIN32)
+/* The performance counter in microseconds, rounded down as the adapter's own clock is, so a
+ * wait's length taken on it is never shorter than the adapter's. */
+static uint64_t qpc_floor_us(void)
+{
+  LARGE_INTEGER counter;
+  LARGE_INTEGER frequency;
+  uint64_t c;
+  uint64_t f;
+
+  (void)QueryPerformanceCounter(&counter);
+  (void)QueryPerformanceFrequency(&frequency);
+  c = (uint64_t)counter.QuadPart;
+  f = (uint64_t)frequency.QuadPart;
+  return ((c / f) * 1000000U) + (((c % f) * 1000000U) / f);
+}
+
+/* The memory the process has committed (its private bytes). */
+static uint64_t private_usage(void)
+{
+  PROCESS_MEMORY_COUNTERS_EX counters;
+  uint64_t bytes = 0U;
+
+  (void)memset(&counters, 0, sizeof(counters));
+  counters.cb = (DWORD)sizeof(counters);
+  if (GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS *)&counters,
+                           (DWORD)sizeof(counters)) != FALSE)
+  {
+    bytes = (uint64_t)counters.PrivateUsage;
+  }
+
+  return bytes;
+}
+
+static HOST(semaphore_t) *s_stack_steps;
+
+/* Runs until the main thread has measured: gives once started, waits at the gate, gives
+ * again at its end. */
+static void big_stack_entry(void *arg)
+{
+  (void)arg;
+  (void)HOST(semaphore_give)(s_stack_steps);
+  wait_at_gate();
+  (void)HOST(semaphore_give)(s_stack_steps);
+}
+
+/* Uses 512 KiB of its stack (probed a page at a time), then gives. */
+static void deep_stack_entry(void *arg)
+{
+  volatile uint8_t deep[512U * 1024U];
+  size_t i;
+
+  (void)arg;
+  for (i = 0U; i < sizeof(deep); i += 4096U)
+  {
+    deep[i] = (uint8_t)(i >> 12);
+  }
+  deep[sizeof(deep) - 1U] = 1U;
+  (void)HOST(semaphore_give)(s_stack_steps);
+}
+
+/* The committed memory while a thread with a 64 MiB stack runs, above what it was before. */
+static uint64_t big_stack_growth(bool detached)
+{
+  uint64_t before = private_usage();
+  uint64_t during = before;
+  HOST(thread_t) *t = NULL;
+  bool started;
+
+  if (detached)
+  {
+    started = HOST(thread_create_detached)(64U * 1024U * 1024U, big_stack_entry, NULL,
+                                           host_priority(), "big");
+  }
+  else
+  {
+    t = HOST(thread_create_heap)(64U * 1024U * 1024U, big_stack_entry, NULL, host_priority(),
+                                 "big");
+    started = (t != NULL);
+  }
+  CHECK(started);
+  if (started)
+  {
+    CHECK(HOST(semaphore_take)(s_stack_steps, 5000U));
+    during = private_usage();
+    test_wake_give(s_gate);
+    CHECK(HOST(semaphore_take)(s_stack_steps, 5000U));
+    if (t != NULL)
+    {
+      CHECK(HOST(thread_join)(t));
+      CHECK(HOST(thread_delete_heap)(t));
+    }
+  }
+
+  return (during > before) ? (during - before) : 0U;
+}
+
+static void test_R32_win32(void)
+{
+  HOST(semaphore_t) *sem = HOST(semaphore_create_heap)(1U, 0U);
+  HOST(queue_t) *queue = HOST(queue_create_heap)(4U, 1U);
+  HOST(event_flags_t) *flags = HOST(event_flags_create_heap)();
+  uint32_t ms;
+  uint32_t item = 0U;
+  uint64_t t0;
+  uint64_t took;
+  uint64_t shortest = UINT64_MAX; /* the least of took - ms * 1000, in µs */
+  int early = 0;
+  int kind;
+  uint64_t growth;
+
+  printf("R32 Win32: waits never early on the performance counter; stacks reserved\n");
+  CHECK((sem != NULL) && (queue != NULL) && (flags != NULL));
+  for (ms = 1U; (ms <= 40U) && (sem != NULL) && (queue != NULL) && (flags != NULL); ms += 3U)
+  {
+    for (kind = 0; kind < 4; kind++)
+    {
+      t0 = qpc_floor_us();
+      if (kind == 0)
+      {
+        CHECK(!HOST(semaphore_take)(sem, ms));
+      }
+      else if (kind == 1)
+      {
+        CHECK(!HOST(queue_receive)(queue, &item, ms));
+      }
+      else if (kind == 2)
+      {
+        CHECK(!HOST(event_flags_wait)(flags, 0x1U, RTOSAL_FLAGS_ANY, ms, NULL));
+      }
+      else
+      {
+        HOST(sleep_ms)(ms);
+      }
+      took = qpc_floor_us() - t0;
+      if (took < ((uint64_t)ms * 1000U))
+      {
+        early++;
+      }
+      else if ((took - ((uint64_t)ms * 1000U)) < shortest)
+      {
+        shortest = took - ((uint64_t)ms * 1000U);
+      }
+      else
+      {
+        /* late, as allowed */
+      }
+    }
+  }
+  CHECK(early == 0);
+  printf("  %d early; the closest ended %lu us after its time\n", early,
+         (unsigned long)shortest);
+  CHECK(HOST(semaphore_delete_heap)(sem));
+  CHECK(HOST(queue_delete_heap)(queue));
+  CHECK(HOST(event_flags_delete_heap)(flags));
+
+  s_stack_steps = HOST(semaphore_create_heap)(2U, 0U);
+  CHECK(s_stack_steps != NULL);
+  if (s_stack_steps != NULL)
+  {
+    growth = big_stack_growth(true);
+    printf("  a 64 MiB detached thread's stack committed %lu KiB\n",
+           (unsigned long)(growth / 1024U));
+    CHECK(growth < (16U * 1024U * 1024U));
+    growth = big_stack_growth(false);
+    printf("  a 64 MiB heap thread's stack committed %lu KiB\n", (unsigned long)(growth / 1024U));
+    CHECK(growth < (16U * 1024U * 1024U));
+    CHECK(HOST(thread_create_detached)(16U * 1024U, deep_stack_entry, NULL, host_priority(),
+                                       "deep"));
+    CHECK(HOST(semaphore_take)(s_stack_steps, 5000U));
+    host_sleep_ms(20U); /* the thread returns from its give */
+    CHECK(HOST(semaphore_delete_heap)(s_stack_steps));
+  }
+}
+#endif
+
 int main(void)
 {
   HOST(recursive_mutex_t) recursive_storage;
@@ -2444,6 +2820,12 @@ int main(void)
   test_R26_thread_flags();
   test_R27_pools();
   test_R28_wake_as_timer_callback();
+  test_R29_detached_threads();
+  test_R30_calloc();
+  test_R31_sleep();
+#if defined(_WIN32)
+  test_R32_win32();
+#endif
   CHECK(test_wake_free(s_gate));
   collect_thread_checks();
   printf("%d checks, %d failures\n", s_checks, s_failures);

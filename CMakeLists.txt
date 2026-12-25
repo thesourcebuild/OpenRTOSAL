@@ -70,9 +70,11 @@ foreach(rtosal_name freertos cmsis threadx zephyr)
   add_library(OpenRTOSAL::${rtosal_name} ALIAS rtosal_${rtosal_name})
 endforeach()
 
-# The host's threads, only when building for the host itself (a cross build, such as the
-# Pico SDK's, has neither).
-if(NOT CMAKE_CROSSCOMPILING)
+# The host's threads: in a build for the host itself, and in a cross build for an operating
+# system that has them (Linux, macOS, Windows: CMake sets UNIX or WIN32 there). A bare-metal
+# cross build has neither; the Pico SDK's, though, sets UNIX on a Linux host (its
+# Platform/PICO.cmake includes UnixPaths), so it is named here.
+if(NOT CMAKE_CROSSCOMPILING OR WIN32 OR (UNIX AND NOT CMAKE_SYSTEM_NAME STREQUAL "PICO"))
   # pthreads where FindThreads found them (CMAKE_USE_PTHREADS_INIT: on MSVC Threads_FOUND is
   # true with Win32 threads, which aren't pthreads). Its variables live in this directory's
   # scope: a parent picks by the targets (if(TARGET rtosal_pthread)).
@@ -112,6 +114,10 @@ if(RTOSAL_BUILD_TESTS)
     enable_testing()
     add_executable(test_rtosal_threads tests/test_rtosal_threads.c)
     target_link_libraries(test_rtosal_threads PRIVATE ${RTOSAL_HOST_ADAPTER})
+    if(WIN32)
+      # R32 reads the process's committed memory (GetProcessMemoryInfo()).
+      target_link_libraries(test_rtosal_threads PRIVATE psapi)
+    endif()
     set_target_properties(test_rtosal_threads PROPERTIES
       C_STANDARD 99
       C_STANDARD_REQUIRED ON

@@ -20,9 +20,11 @@ add_subdirectory(<OpenRTOSAL>)
 target_link_libraries(app PRIVATE rtosal_pthread)
 ```
 
-The target exists only in a build for the host itself (not a cross build), and only where
-CMake's `FindThreads` finds POSIX threads. Without CMake, add `src/rtosal_pthread.c` and
-`src/` to the build, and link the threads library (`-pthread`).
+The target exists in a build for the host itself, and in a cross build for an operating
+system CMake marks `UNIX` (Linux or macOS, say, with `CMAKE_SYSTEM_NAME` set), but not in a
+bare-metal one (the Pico SDK's), and only where CMake's `FindThreads` finds POSIX threads.
+Without CMake, add `src/rtosal_pthread.c` and `src/` to the build, and link the threads
+library (`-pthread`).
 
 In a strict C99 build (`-std=c99`), a file that includes `rtosal_pthread.h` defines
 `_POSIX_C_SOURCE` before any include:
@@ -52,7 +54,11 @@ functions and both kinds of helper are always declared.
 | `RTOSAL_PTHREAD_HAS_THREAD_FLAGS` | 1 | `thread_flags_set` |
 | `RTOSAL_PTHREAD_HAS_THREAD_FLAGS_SELF` | 1 | `thread_flags_wait`, `_clear`, `_get` |
 | `RTOSAL_PTHREAD_HAS_POOL`, `RTOSAL_PTHREAD_HAS_POOL_STATIC`, `RTOSAL_PTHREAD_HAS_POOL_HEAP` | 1 | the pool calls and both kinds of helper |
+| `RTOSAL_PTHREAD_HAS_THREAD_DETACHED` | 1 | `thread_create_detached` |
+| `RTOSAL_PTHREAD_HAS_CALLOC` | 1 | `calloc`, `free` |
+| `RTOSAL_PTHREAD_HAS_SLEEP` | 1 | `sleep_ms` |
 | `RTOSAL_PTHREAD_HAS_TIME_MS_FROM_ISR`, `RTOSAL_PTHREAD_HAS_EVENT_FLAGS_FROM_ISR`, `RTOSAL_PTHREAD_HAS_THREAD_FLAGS_FROM_ISR`, `RTOSAL_PTHREAD_HAS_POOL_FROM_ISR` | 0 | nothing |
+| `RTOSAL_PTHREAD_HAS_SCHEDULER` | 0 | nothing: there is no scheduler to start |
 
 A host has no interrupts, so no `_from_isr` function is declared, not even the semaphore's
 give or the queue's send.
@@ -123,12 +129,13 @@ Shared rules: [README](../README.md) ("The three functions") and
   wake's wait, they don't wait at 0: `rtosal_pthread_queue_receive(q, &m, lib_poll())`
   returns at once when the poll returns 0.
 - **The clock:** deadlines are on `CLOCK_MONOTONIC`, so a change of the wall clock doesn't move
-  them. macOS has no `pthread_condattr_setclock()`, so there every condition variable of the
-  adapter (the wake's, and those of the mutex, the semaphore, the queue, the event flags, the
-  threads, the timers and the pools) runs on `CLOCK_REALTIME`. Each wait still keeps its
-  deadline on `CLOCK_MONOTONIC` and converts it at every wait: when the wall clock steps
-  forward, the wait ends early, finds its deadline not yet reached, and waits again for the
-  rest, so it never ends early. A step backward can make one wait late, by the step.
+  them. macOS has no `pthread_condattr_setclock()`, so there every timed wait of the adapter
+  (the wake's, and those of the mutex, the semaphore, the queue, the event flags, the threads,
+  the timers and the pools) is a relative one, `pthread_cond_timedwait_relative_np()`, for the
+  time left until its deadline on `CLOCK_MONOTONIC`, which the wall clock doesn't move. A
+  relative wait that ends before the deadline waits again for the rest, so it never ends
+  early. (`rtosal_pthread.c` defines `_DARWIN_C_SOURCE` on macOS, which that call needs beside
+  `_POSIX_C_SOURCE`.)
 - **Ends:** a wait whose time ran out checks once more whether what it waited for has come
   (a waiter that timed out may have taken the signal meant for it). A wait that ends in an
   error other than its timeout returns `false`, and so does a timed wait when the clock can't
@@ -244,11 +251,13 @@ Shared rules: [QUEUES.md](../QUEUES.md).
   A NULL stack or `stack_bytes` 0 gives NULL. A heap thread's stack comes from the system:
   `stack_bytes` 0 takes the default size, and another value below `PTHREAD_STACK_MIN` gives
   NULL.
-- **Priorities** are the numbers of the creating thread's scheduling policy, which the new
-  thread gets explicitly (not inherited). The priority must lie within
-  `sched_get_priority_min()` .. `sched_get_priority_max()` of that policy: under Linux's
-  default `SCHED_OTHER` that is only 0, and other systems have other ranges. Out of range,
-  create gives NULL and `rtosal_pthread_thread_set_priority` returns `false`.
+- **Priorities** are the numbers of the creating thread's scheduling policy. The creating
+  thread's own priority makes the new thread inherit its scheduling (`PTHREAD_INHERIT_SCHED`),
+  so it works under every policy, `SCHED_BATCH` and `SCHED_IDLE` included, which glibc can't
+  set explicitly. Any other priority is set explicitly, with the creator's policy, and must
+  lie within `sched_get_priority_min()` .. `sched_get_priority_max()` of that policy: under
+  Linux's default `SCHED_OTHER` that is only 0, and other systems have other ranges. Out of
+  range, create gives NULL and `rtosal_pthread_thread_set_priority` returns `false`.
   `set_priority` keeps the thread's policy. `SCHED_FIFO` and `SCHED_RR` need privileges the
   process may not have; the create then gives NULL.
 - **The name is ignored.**
@@ -263,6 +272,13 @@ Shared rules: [QUEUES.md](../QUEUES.md).
   delete returns `false`, and releases nothing, while the thread runs and when called from
   the thread itself.
 - **No suspend or resume:** POSIX has neither.
+- **A thread nobody joins**, `rtosal_pthread_thread_create_detached(stack_bytes, entry, arg,
+  priority, name)`, is a pthread created `PTHREAD_CREATE_DETACHED` with the attributes a heap
+  thread gets (its stack from the system, `stack_bytes` 0 the default, the priority as
+  above). It has no record: its entry and argument travel in a small block from `malloc()`,
+  which the new thread frees before it runs the entry (and the creator frees if no thread
+  started). `true` if it started. When the entry returns the thread ends and the system frees
+  its stack. `rtosal_pthread_thread_self()` is NULL in it, and it has no thread flags.
 
 The priority that fits any policy is the creating thread's own:
 
@@ -291,11 +307,21 @@ Shared rules: [THREADS.md](../THREADS.md).
   or macOS.
 - `rtosal_pthread_time_ms()` is the low 32 bits of the same count, so it wraps every 2^32 ms
   (about 49.7 days); compare with `(uint32_t)(now - start) >= period`.
-- Both run on `CLOCK_MONOTONIC` on macOS too, where the waits' deadlines are on
-  `CLOCK_REALTIME` ([Timeouts and the clock](#timeouts-and-the-clock)).
+- Both run on `CLOCK_MONOTONIC` on macOS too, and so do the waits' deadlines there
+  ([Timeouts and the clock](#timeouts-and-the-clock)).
 - Any thread.
+- **Sleep:** `rtosal_pthread_sleep_ms(ms)` is `nanosleep()` for `ms`; a signal that ends it
+  early (`EINTR`) makes it sleep again for what is left, so it sleeps at least `ms`. 0 calls
+  nothing; `0xFFFFFFFF` sleeps that many milliseconds (about 49.7 days). Any thread.
 
 Shared rules: [TIME.md](../TIME.md).
+
+## calloc and free
+
+`rtosal_pthread_calloc(count, size)` is the C library's `calloc()`, and `rtosal_pthread_free(p)`
+its `free()` (NULL does nothing). It gives NULL for a count or size of 0, and for a product
+above `0xFFFFFFFF` (or `SIZE_MAX`), checked before `calloc()` is called, so the system's
+allocator never sees such a size; else NULL when there is no memory. Any thread.
 
 ## Event flags
 
@@ -329,10 +355,9 @@ Shared rules: [EVENT_FLAGS.md](../EVENT_FLAGS.md).
   the thread-flag calls on the calling thread return `false` / 0. The callback may call
   anything that doesn't wait long; a long call delays the timer's next ones.
 - **Deadlines:** the thread waits on the timer's condition variable for an absolute deadline
-  on `rtosal_pthread_time_ms64()`'s clock (`CLOCK_MONOTONIC`); it doesn't poll. On macOS the
-  condition variable runs on `CLOCK_REALTIME`, so the deadline is converted at each wait: a
-  step of the wall clock during one wait can move that one call, and the next wait is worked
-  out afresh.
+  on `rtosal_pthread_time_ms64()`'s clock (`CLOCK_MONOTONIC`); it doesn't poll. On macOS it
+  waits, relatively, for the time left until that deadline, so a step of the wall clock moves
+  no call.
 - **Periodic:** the next deadline is the last one plus the period, so after a late call
   (a loaded machine) the missed calls follow back to back. A call is never early.
   **One-shot:** it is marked stopped just before its call, so
@@ -428,13 +453,23 @@ Shared rules: [POOLS.md](../POOLS.md).
 | Pool | stride times `count` within `UINT32_MAX` bytes (heap: plus the control block) |
 | Timer period | 1 to `UINT32_MAX` ms |
 | Static thread stack | at least `PTHREAD_STACK_MIN`, page-aligned |
+| `calloc` | `count * size` up to `0xFFFFFFFF` (and `SIZE_MAX`) |
+| `sleep_ms` | `0xFFFFFFFF` ms at most (about 49.7 days); never forever |
 
 ## Not tested here
 
 The adapter runs in `tests/test_rtosal_threads.c` on Linux: the `desktop` and `sanitize`
-presets (AddressSanitizer and UndefinedBehaviorSanitizer), and ThreadSanitizer. Not run:
+presets (AddressSanitizer and UndefinedBehaviorSanitizer), and ThreadSanitizer; and a cross
+build for arm64 Linux is built (not run). Not run:
 
-- **macOS itself:** its code path (condition variables on `CLOCK_REALTIME`, the timer's
-  deadline converted at each wait) runs on Linux, built with `-D__APPLE__`; no real macOS.
+- **macOS itself:** its code path (relative waits on condition variables without a clock
+  attribute, for the timers too) runs on Linux, built with `-D__APPLE__` and a stand-in for
+  macOS's `pthread_cond_timedwait_relative_np()`; no real macOS:
+
+  ```sh
+  gcc -std=c99 -D__APPLE__ -include tests/apple_on_linux/relative_wait.h -Isrc -Itests tests/test_rtosal_threads.c src/rtosal_pthread.c tests/apple_on_linux/relative_wait.c -pthread -o apple
+  ./apple
+  ```
+
 - **Other POSIX systems** (the BSDs, others), and real-time policies (`SCHED_FIFO`,
   `SCHED_RR`).

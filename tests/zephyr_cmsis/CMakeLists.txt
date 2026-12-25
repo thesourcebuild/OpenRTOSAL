@@ -1,10 +1,13 @@
 # OpenRTOSAL's CMSIS-RTOS2 adapter on Zephyr's CMSIS layer, native_sim: every adapter function
-# is linked, and the app runs the queue-size check, time, event flags, timers, thread flags
-# and memory pools (README.md, Tests):
+# is linked, and the app runs the queue-size check, time, event flags, timers, thread flags,
+# memory pools, threads nobody joins, calloc and free, sleep and the kernel's state
+# (README.md, Tests):
 #   west build -b native_sim/native/64 <this folder>
 #   build/zephyr/zephyr.exe -stop_at=20    (prints "N checks, 0 failures")
-# Variants: -- -DRTOSAL_CMSIS_NO_THREADS=ON (no thread functions, for every file), and
-#           -- -DEXTRA_CONF_FILE=timeout32.conf (32-bit timeouts at 10 kHz: the long-wait cap)
+# Variants: -- -DRTOSAL_CMSIS_NO_THREADS=ON (no thread functions but the detached create, for
+#           every file), -- -DEXTRA_CONF_FILE=timeout32.conf (32-bit timeouts at 10 kHz: the
+#           long-wait cap), and -- -DCONFIG_HEAP_MEM_POOL_SIZE=0 (no system heap: no pools,
+#           no calloc)
 cmake_minimum_required(VERSION 3.20.0)
 find_package(Zephyr REQUIRED HINTS $ENV{ZEPHYR_BASE})
 project(rtosal_zephyr_cmsis_test C)

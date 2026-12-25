@@ -31,7 +31,7 @@ types. Define them for the whole build (every file that includes the header, and
 | Definition | What it does |
 |---|---|
 | `RTOSAL_CMSIS_RTX` | Define it on CMSIS-RTX. The static thread, timer and pool storage then use RTX's control-block types; queue sizes are checked against RTX's own layout (`osRtxMessageQueueMemSize()`); a timer's state is read with `osTimerIsRunning()`; event flags have 31 bits; and the adapter skips its owner check before a mutex unlock (RTX refuses another thread's unlock itself). |
-| `RTOSAL_CMSIS_NO_THREADS` | No thread functions, no thread types, no thread flags. Required on CMSIS-FreeRTOS built with `configUSE_OS2_THREAD_SUSPEND_RESUME 0`. |
+| `RTOSAL_CMSIS_NO_THREADS` | No thread functions, no thread types, no thread flags, all but `rtosal_cmsis_thread_create_detached` (which needs only `osThreadNew()`). Required on CMSIS-FreeRTOS built with `configUSE_OS2_THREAD_SUSPEND_RESUME 0`. |
 | `RTOSAL_CMSIS_NO_TIMERS` | No timer functions or types, and no `osTimer*` call. Required where the layer has no timers (CMSIS-FreeRTOS without `configUSE_OS2_TIMER`). |
 | `RTOSAL_CMSIS_NO_EVENT_FLAGS` | No event-flag functions, and no `osEventFlags*` call. Required where the layer has no event flags (CMSIS-FreeRTOS built without `event_groups.c`). |
 | `RTOSAL_CMSIS_THREAD_CB_SIZE` and `RTOSAL_CMSIS_SEMAPHORE_CB_SIZE` | Generic layers: the control blocks of a static thread and of its done semaphore, in bytes. Define both or neither (one alone is an `#error`). |
@@ -50,7 +50,7 @@ the sizes.
 - **CMSIS-RTX:** define `RTOSAL_CMSIS_RTX`. Heap threads, timers and pools take OpenRTOSAL's
   record from the C library's `malloc()`, which must be thread-safe: RTX makes the C library
   thread-safe only with Arm Compiler 6, and GCC with newlib needs CMSIS-Compiler's OS
-  interface.
+  interface. Threads nobody joins and `rtosal_cmsis_calloc` don't use `malloc()`.
 - **CMSIS-FreeRTOS:**
   - `configUSE_OS2_THREAD_FLAGS 1` (its default) for the wake and the thread flags.
   - `configSUPPORT_STATIC_ALLOCATION 1` for the `_create_static` helpers and
@@ -73,7 +73,9 @@ the sizes.
   - Memory pools need Zephyr's system heap: `K_HEAP_MEM_POOL_SIZE` above 0
     (`CONFIG_HEAP_MEM_POOL_SIZE`, or what a subsystem adds with `HEAP_MEM_POOL_ADD_SIZE_*`).
     The layer's `osMemoryPoolNew()` calls `k_calloc()`, which exists only with that heap, so
-    without it the pool functions aren't declared.
+    without it the pool functions aren't declared, and neither are calloc and free.
+  - Threads nobody joins with the layer's default stack need
+    `CONFIG_CMSIS_V2_THREAD_DYNAMIC_MAX_COUNT` above 0 (0 by default): else they give `false`.
   - Heap threads, timers and pools take OpenRTOSAL's record from `malloc()`. With Zephyr's
     common C library (minimal libc, picolibc) that needs `CONFIG_COMMON_LIBC_MALLOC_ARENA_SIZE`
     above 0; it is 0 by default with `CONFIG_MINIMAL_LIBC`, and those helpers then always give
@@ -102,6 +104,9 @@ neither are its types.
 | `RTOSAL_CMSIS_HAS_THREAD_FLAGS`, `RTOSAL_CMSIS_HAS_THREAD_FLAGS_SELF`, `RTOSAL_CMSIS_HAS_THREAD_FLAGS_FROM_ISR` | `RTOSAL_CMSIS_HAS_THREAD`, and on Zephyr's layer Zephyr 4.2 or later |
 | `RTOSAL_CMSIS_HAS_POOL`, `RTOSAL_CMSIS_HAS_POOL_HEAP`, `RTOSAL_CMSIS_HAS_POOL_FROM_ISR` | always, except on Zephyr's layer without a system heap (`K_HEAP_MEM_POOL_SIZE` not defined, or 0) |
 | `RTOSAL_CMSIS_HAS_POOL_STATIC` | `RTOSAL_CMSIS_HAS_POOL`, on Zephyr's layer, on RTX, or with `RTOSAL_CMSIS_POOL_CB_SIZE` |
+| `RTOSAL_CMSIS_HAS_THREAD_DETACHED` | always, also with `RTOSAL_CMSIS_NO_THREADS` |
+| `RTOSAL_CMSIS_HAS_CALLOC` | as `RTOSAL_CMSIS_HAS_POOL` |
+| `RTOSAL_CMSIS_HAS_SLEEP`, `RTOSAL_CMSIS_HAS_SCHEDULER` | always |
 
 The usable bits: `RTOSAL_CMSIS_EVENT_FLAGS_BITS` (see [Setup](#setup)) and
 `RTOSAL_CMSIS_THREAD_FLAGS_BITS`, bits 0 to 30 except `RTOSAL_CMSIS_WAKE_FLAG`
@@ -131,15 +136,18 @@ configuration can't support them, instead of being left out:
 |---|---|---|---|
 | `rtosal_cmsis_wake`, `rtosal_cmsis_queue_wake`, `rtosal_cmsis_time_ms`, `rtosal_cmsis_time_ms64` | yes | yes | yes |
 | Every `_from_isr` function | yes | yes | yes |
-| Every `_create_static` and `_create_heap` helper | yes | no | no |
+| Every `_create_static` and `_create_heap` helper, `rtosal_cmsis_thread_create_detached`, `rtosal_cmsis_calloc`, `rtosal_cmsis_free` | yes | no | no |
+| `rtosal_cmsis_sleep_ms` | yes | no | no |
+| `rtosal_cmsis_scheduler_running`, `rtosal_cmsis_scheduler_init`, `rtosal_cmsis_scheduler_start` | start-up code ([below](#calloc-free-sleep-and-the-kernels-start)) | no | no |
 | `rtosal_cmsis_wait`, `rtosal_cmsis_wake_self` | the thread that waits | no | no |
 | `rtosal_cmsis_thread_delete_static`, `rtosal_cmsis_thread_delete_heap` | another thread | no | no |
 | `rtosal_cmsis_thread_flags_wait`, `rtosal_cmsis_thread_flags_clear`, `rtosal_cmsis_thread_flags_get` | a thread OpenRTOSAL created | no | no |
 | The timer functions (start, stop, set_period, is_active, delete) | yes | no | never |
 | Everything else (the lock, the locks, takes, sends, receives, counts, gets, deletes, the other thread functions) | yes | no | RTX and CMSIS-FreeRTOS, if it doesn't wait (`RTOSAL_NO_WAIT`) |
 
-**Start-up code** is the time after `osKernelInitialize()` and before `osKernelStart()`,
-where nothing else runs. There the creates may run, and so may
+**Start-up code** is the time after `osKernelInitialize()` (`rtosal_cmsis_scheduler_init()`)
+and before `osKernelStart()` (`rtosal_cmsis_scheduler_start()`), where nothing else runs.
+There the creates may run, detached threads and `rtosal_cmsis_calloc` included, and so may
 `rtosal_cmsis_thread_suspend` and `rtosal_cmsis_thread_resume`; the other thread functions
 refuse until the kernel runs ([Threads](#threads)). Zephyr's kernel runs before `main()`, so
 on Zephyr's layer there is no start-up phase: `main()` is a thread.
@@ -420,6 +428,20 @@ Shared rules: [QUEUES.md](../QUEUES.md).
   wait waits again. Zephyr's layer gives true and does nothing.
 - **One core only.** CMSIS has no per-core query, so delete can't tell whether a thread still
   runs on another core. On multi-core FreeRTOS, use the FreeRTOS adapter.
+- **A thread nobody joins**, `rtosal_cmsis_thread_create_detached(stack_bytes, entry, arg,
+  priority, name)`, is `osThreadNew(entry, arg, &attr)` with `osThreadDetached`, the name,
+  the priority and the stack size, and nothing more: no record, no `malloc()`, no done
+  semaphore, no start function. `true` if the layer created it. Its checks are
+  `_create_heap`'s (an entry, a priority from `osPriorityIdle + 1` to `osPriorityISR - 1`, a
+  heap stack size as above, the kernel initialized), and it is declared also with
+  `RTOSAL_CMSIS_NO_THREADS`. Its end depends on the layer: on RTX and Zephyr's layer the entry
+  may return, which ends the thread (RTX frees a detached thread's control block and stack);
+  **on CMSIS-FreeRTOS the entry runs as the FreeRTOS task itself and must not return**: it
+  ends with `osThreadExit()`. `rtosal_cmsis_thread_self()` is NULL in it, and it has no thread
+  flags of OpenRTOSAL's (the layer's own `osThreadFlags*` still work). On Zephyr's layer it
+  takes a control block and a stack from the layer's fixed sets
+  (`CONFIG_CMSIS_V2_THREAD_MAX_COUNT`, `CONFIG_CMSIS_V2_THREAD_DYNAMIC_MAX_COUNT`), which never
+  come back: that many over the program's life.
 - **Zephyr's layer:**
   - A static stack comes from `K_THREAD_STACK_DEFINE()`, with `K_THREAD_STACK_SIZEOF()` as
     its size (guard and MPU alignment), because `osThreadNew()` hands it straight to
@@ -627,6 +649,47 @@ rtosal_cmsis_pool_t *p = rtosal_cmsis_pool_create_static(
 
 Shared rules: [POOLS.md](../POOLS.md).
 
+## calloc, free, sleep and the kernel's start
+
+- **calloc** (`RTOSAL_CMSIS_HAS_CALLOC`, as the pools) takes its memory from the kernel,
+  never from the C library's heap (newlib's `malloc()` isn't thread-safe under RTX5 without
+  CMSIS-Compiler's OS interface). On RTX, CMSIS-FreeRTOS and generic layers each call makes a
+  memory pool of one block: `osMemoryPoolNew(1, bytes, NULL)` and `osMemoryPoolAlloc(pool, 0)`,
+  where `bytes` is `8 + count * size` rounded up to a multiple of 8. The block starts with the
+  pool's id; you get the bytes after the first 8, zeroed, so they keep the block's 8-byte
+  alignment. **free** reads the id back, then `osMemoryPoolFree()` and
+  `osMemoryPoolDelete()`. NULL for a count or size of 0, `bytes` of `0x80000000` or more
+  (RTX refuses a block of 2^31 bytes; so at most `0x7FFFFFF0` bytes are asked), the kernel
+  not initialized yet (`osKernelGetState()` inactive, or an error), or no memory.
+- **What a calloc costs:** one pool's control block and its memory from the layer: on RTX from
+  its dynamic memory (or, with object-specific memory, `OS_MEMPOOL_NUM` pools and
+  `OS_MEMPOOL_DATA_SIZE` bytes in all, which then bound the live callocs); on CMSIS-FreeRTOS
+  two `pvPortMalloc()` blocks and a counting semaphore. It may be called from a thread, or at
+  start-up once the kernel is initialized, never from an interrupt.
+- **On Zephyr's layer** calloc is `k_aligned_alloc(8, n)` and `memset()`, from Zephyr's system
+  heap, and free is `k_free()`; NULL also for a product above `0xFFFFFFFF` (or `SIZE_MAX`). A
+  pool per call would take one of the layer's `CONFIG_CMSIS_V2_MEM_SLAB_MAX_COUNT` pool
+  control blocks (5 by default), and `k_calloc()`'s pointer-size header could leave the memory
+  4 mod 8 on a 32-bit target.
+- **Sleep:** `rtosal_cmsis_sleep_ms(ms)` is `osDelay()`, with `ms` rounded up to ticks as the
+  timed waits are and capped the same way (Zephyr's 32-bit timeouts included). 0 calls
+  nothing. `0xFFFFFFFF` passes `osWaitForever`: forever on RTX, `portMAX_DELAY` ticks on
+  CMSIS-FreeRTOS, and on Zephyr's layer forever with 32-bit timeouts, `0xFFFFFFFF` ticks with
+  64-bit ones. From a thread only.
+- **The kernel's start:**
+  - `rtosal_cmsis_scheduler_running()`: `true` when `osKernelGetState()` is running, locked
+    or suspended.
+  - `rtosal_cmsis_scheduler_init()`: `osKernelInitialize()` while the kernel is inactive;
+    `true` once it is initialized, also when it was already (ready, running, locked,
+    suspended), `false` on an error. Start-up code calls it before it creates anything:
+    OpenRTOSAL's creates, the detached one included, and `rtosal_cmsis_calloc` refuse before
+    it (RTX sets up its memory there).
+  - `rtosal_cmsis_scheduler_start()`: `osKernelStart()` when the kernel isn't running yet. It
+    returns only if the start failed (before `scheduler_init`, for one) or the kernel runs
+    already: `false`.
+  - **On Zephyr's layer** the kernel runs before `main()`: running and init are `true`, start
+    is `false`, and none of them calls the layer.
+
 ## Limits
 
 | Limit | Value |
@@ -639,19 +702,23 @@ Shared rules: [POOLS.md](../POOLS.md).
 | Semaphore maximum | 65535 on RTX (`osRtxSemaphoreTokenLimit`); elsewhere the layer's |
 | Queue | `item_size * length` at most `UINT32_MAX` bytes (on RTX its own layout too); on Zephyr's layer a heap queue at most `CONFIG_CMSIS_V2_MSGQ_MAX_DYNAMIC_SIZE` |
 | Memory pool | the blocks at most `UINT32_MAX` bytes in all |
+| `rtosal_cmsis_calloc` | at most `0x7FFFFFF0` bytes (`count * size`); on Zephyr's layer `0xFFFFFFFF` (and `SIZE_MAX`) |
 | `rtosal_cmsis_time_ms()` | wraps every 2^32 ms (about 49.7 days); at a tick rate that doesn't divide 1000, it jumps when the tick count wraps |
 
 ## Not tested here
 
-- **RTX, CMSIS-FreeRTOS and generic layers are only compiled,** never run: strict C99 with
-  the full warning set against CMSIS 6.3.0's `cmsis_os2.h` (generic with and without the
+- **RTX, CMSIS-FreeRTOS and generic layers are only compiled here,** never run: strict C99
+  with the full warning set against CMSIS 6.4.0's `cmsis_os2.h` (generic with and without the
   sizes, and with each `RTOSAL_CMSIS_NO_*`), against CMSIS-RTX 5.9.1's `rtx_os.h`, and for
   Cortex-M4 with arm-none-eabi-gcc. What this page says about those layers' behaviour comes
-  from their sources (CMSIS-RTX 5.9.1, CMSIS-FreeRTOS 11.3.0). The generic one-shot rule is
-  tested only on the host.
+  from their sources (CMSIS-RTX 5.9.1, CMSIS-FreeRTOS 11.3.0 and 11.3.3). The generic
+  one-shot rule is tested only on the host. 0.6.0's threads nobody joins, the pool-based
+  calloc and free, sleep and the kernel's start run on RTX5 in QEMU in OpenFFTP_Lwip's tests,
+  not here.
 - **Zephyr's layer runs** on `native_sim/64` with Zephyr 4.5.1 (`tests/zephyr_cmsis`): time,
   event flags, timers, thread flags (in OpenRTOSAL threads, set from a thread and from a
-  `k_timer` interrupt), static and heap pools, the queue size check, and the 32-bit-timeout
-  cap at 10 kHz; also with `RTOSAL_CMSIS_NO_THREADS` and without a system heap. Every other
-  function is linked there, not run. Zephyr SMP and versions before 4.5.1 are only compiled
-  (with a forced version), and nothing runs on real hardware.
+  `k_timer` interrupt), static and heap pools, the queue size check, the 32-bit-timeout
+  cap at 10 kHz, threads nobody joins, calloc and free, sleep and the kernel's state; also
+  with `RTOSAL_CMSIS_NO_THREADS` and without a system heap. Every other function is linked
+  there, not run. Zephyr SMP and versions before 4.5.1 are only compiled (with a forced
+  version), and nothing runs on real hardware.

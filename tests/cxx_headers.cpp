@@ -3,7 +3,8 @@
  * @brief Compiled as C++, never linked or run: the host adapter's helpers give objects that
  *        go to its calls, to the lock and wake hook types and to the thread entry type
  *        without a cast; the wake is a timer callback, and the event flags, timer and pool
- *        handles go to their calls as they are.
+ *        handles go to their calls as they are; a detached thread takes the C++ entry, and
+ *        calloc, free and sleep compile.
  *
  * SPDX-License-Identifier: MIT
  */
@@ -116,6 +117,10 @@ void rtosal_cxx_headers_check(void)
   (void)(rtosal_win32_thread_self() == other);
   (void)rtosal_win32_thread_delete_heap(thread);
   (void)rtosal_win32_thread_delete_heap(other);
+  (void)rtosal_win32_thread_create_detached(0U, cxx_entry, NULL, THREAD_PRIORITY_NORMAL, "cxx");
+  (void)rtosal_win32_thread_create_detached(0U, entry, NULL, THREAD_PRIORITY_NORMAL, NULL);
+  rtosal_win32_free(rtosal_win32_calloc(4U, 4U));
+  rtosal_win32_sleep_ms(1U);
   (void)rtosal_win32_wake_delete_heap(wake);
   (void)rtosal_win32_queue_delete_heap(heap_queue);
   (void)rtosal_win32_queue_delete_static(queue);
@@ -227,6 +232,10 @@ void rtosal_cxx_headers_check(void)
   (void)(rtosal_pthread_thread_self() == other);
   (void)rtosal_pthread_thread_delete_heap(thread);
   (void)rtosal_pthread_thread_delete_static(other);
+  (void)rtosal_pthread_thread_create_detached(0U, cxx_entry, NULL, 0, "cxx");
+  (void)rtosal_pthread_thread_create_detached(0U, entry, NULL, 0, NULL);
+  rtosal_pthread_free(rtosal_pthread_calloc(4U, 4U));
+  rtosal_pthread_sleep_ms(1U);
   (void)rtosal_pthread_wake_delete_heap(heap_wake);
   (void)rtosal_pthread_wake_delete_static(wake);
   (void)rtosal_pthread_queue_delete_heap(heap_queue);
