@@ -1,15 +1,21 @@
 # Event flags and thread flags
 
-An event-flags group holds a set of bits. Any task, and on the RTOSes an interrupt, sets bits
-in it; a task waits until any of some bits are set, or all of them, and can clear the bits it
-waited for as it wakes. Thread flags are the same kind of bits sent to one thread: each thread
-OpenRTOSAL created has its own, anyone may set them, and only the thread itself waits for them.
-Back to the [README](README.md).
+An event-flags group is a set of bits that tasks share. You set bits in it, and a task waits
+for them.
+
+- Any task can set bits. On FreeRTOS, CMSIS-RTOS2, ThreadX and Zephyr, an interrupt can too.
+- A task waits until any of some bits are set, or until all of them are.
+- The task can clear the bits it waited for as it wakes.
+
+Thread flags are the same kind of bits, but they belong to one thread. See
+[Thread flags](#thread-flags) below.
+
+The [README](README.md) lists the other topics.
 
 ## The functions
 
-`<rtos>` is `freertos`, `cmsis`, `threadx`, `zephyr`, `pthread` or `win32`; `e` is the group a
-create helper returned.
+`<rtos>` is `freertos`, `cmsis`, `threadx`, `zephyr`, `pthread` or `win32`. `e` is the group
+you got from a create helper.
 
 | Function | What it does | Returns |
 |---|---|---|
@@ -21,94 +27,55 @@ create helper returned.
 | `rtosal_<rtos>_event_flags_set_from_isr(e, bits)` | the same from an interrupt (not on the hosts) | `true` when done or, on FreeRTOS and CMSIS-FreeRTOS, queued ([below](#from-an-interrupt)) |
 | `rtosal_<rtos>_event_flags_clear(e, bits)` | clears `bits` | `true` when done; `false` as for `set` |
 | `rtosal_<rtos>_event_flags_get(e)` | reads the bits | the bits set now; 0 for NULL |
-| `rtosal_<rtos>_event_flags_wait(e, bits, mode, ms, got)` | waits up to `ms` until any or all of `bits` are set (`mode`, [below](#waiting-the-modes)) | `true` if that happened in time, with `*got` = the group's bits `& bits` then; `false` on a timeout, for NULL, `bits` 0 or outside the usable bits, or a bad `mode`, with `*got` = 0 |
+| `rtosal_<rtos>_event_flags_wait(e, bits, mode, ms, got)` | waits up to `ms` until any or all of `bits` are set (`mode`, [below](#wait-modes)) | `true` if that happened in time, with `*got` = the group's bits `& bits` then; `false` on a timeout, for NULL, `bits` 0 or outside the usable bits, or a bad `mode`, with `*got` = 0 |
 
-`bits`, `mode`, `ms` and the returns are `uint32_t`; `got` may be NULL. Two arguments differ
-from this table:
+`bits`, `mode`, `ms` and the returns are `uint32_t`. `got` may be NULL.
 
-- **CMSIS-RTOS2's `_create_static` takes a control block and its size:**
-  `rtosal_cmsis_event_flags_create_static(cb_mem, cb_size)` (the size is in
-  [CREATING_OBJECTS.md](CREATING_OBJECTS.md#settings-per-rtos)).
-- **ThreadX's `_create_heap` takes the byte pool:** `rtosal_threadx_event_flags_create_heap(pool)`.
+Two adapters take different arguments:
 
-| RTOS | Handle (`e`) | `storage` for `_create_static` |
-|---|---|---|
-| FreeRTOS | `EventGroupHandle_t` | `rtosal_freertos_event_flags_t` (`StaticEventGroup_t`) |
-| CMSIS-RTOS2 | `osEventFlagsId_t` | `cb_mem` of `cb_size` bytes |
-| ThreadX | `rtosal_threadx_event_flags_t *` | `rtosal_threadx_event_flags_t` (`TX_EVENT_FLAGS_GROUP`) |
-| Zephyr | `rtosal_zephyr_event_flags_t *` | `rtosal_zephyr_event_flags_t` (`struct k_event`) |
-| POSIX threads | `rtosal_pthread_event_flags_t *` | `rtosal_pthread_event_flags_t` (OpenRTOSAL's own) |
-| Win32 | `rtosal_win32_event_flags_t *` | `rtosal_win32_event_flags_t` (OpenRTOSAL's own) |
+- CMSIS-RTOS2: `rtosal_cmsis_event_flags_create_static(cb_mem, cb_size)`. The sizes are in
+  [CREATING_OBJECTS.md](CREATING_OBJECTS.md#settings-per-rtos).
+- ThreadX: `rtosal_threadx_event_flags_create_heap(pool)`. The argument is the byte pool.
 
-On FreeRTOS, CMSIS-RTOS2, ThreadX and Zephyr a group made with the RTOS's own call works with
-these functions too; on POSIX threads and Win32 it must come from the helpers
-([CREATING_OBJECTS.md](CREATING_OBJECTS.md#what-must-come-from-the-helpers)).
+`event_flags_set_from_isr` exists only on FreeRTOS, CMSIS-RTOS2, ThreadX and Zephyr. POSIX
+threads and Win32 have no interrupts. On FreeRTOS, CMSIS-RTOS2 and Zephyr, which event-flag
+functions exist depends on your configuration. The macro `RTOSAL_<RTOS>_HAS_EVENT_FLAGS` is 1
+when they do. Each `docs/<rtos>.md` page lists the other macros and what they need.
 
-Not every adapter has every function. The macros `RTOSAL_<RTOS>_HAS_EVENT_FLAGS` (set, clear,
-get, wait), `..._EVENT_FLAGS_STATIC`, `..._EVENT_FLAGS_HEAP` and `..._EVENT_FLAGS_FROM_ISR` are 1
-where their functions exist ([Per RTOS](#per-rtos)); a function that doesn't exist isn't
-declared.
+## Wait modes
 
-## Waiting: the modes
+`mode` says what to wait for. Use one of these, from `rtosal.h`:
 
-`mode` is one of these, in `rtosal.h`, optionally ORed with `RTOSAL_FLAGS_CLEAR`:
+- `RTOSAL_FLAGS_ANY` (0) waits until any of `bits` is set. `*got` tells you which ones.
+- `RTOSAL_FLAGS_ALL` (1) waits until all of `bits` are set. `*got` is then `bits`.
 
-- **`RTOSAL_FLAGS_ANY` (0):** wait until any of `bits` is set. `*got` tells which of them were.
-- **`RTOSAL_FLAGS_ALL` (1):** wait until all of `bits` are set. `*got` is then `bits`.
-- **`RTOSAL_FLAGS_CLEAR` (2):** when the wait succeeds, clear the bits waited for (`bits`), in
-  the same step as the check, so no bit set in between is lost. Other bits stay as they are.
+You may add `RTOSAL_FLAGS_CLEAR` (2) with `|`. Then a wait that succeeds also clears the bits
+it waited for. The check and the clear happen in one step, so a bit set in between is never
+lost. Other bits stay as they are. Any other bit in `mode` makes the wait return `false`.
 
-Any other bit in `mode` gives `false`. `ms` follows the rules of every call that waits
-([TIME.md](TIME.md#timeouts)).
+Three rules hold on every RTOS:
 
-- **Without `RTOSAL_FLAGS_CLEAR` the bits stay set:** a second wait for them returns `true` at
+- Without `RTOSAL_FLAGS_CLEAR`, the bits stay set. A second wait for them returns `true` at
   once. Clear them with `event_flags_clear`, or wait with `RTOSAL_FLAGS_CLEAR`.
-- **A wait that fails clears nothing:** a timeout, or an `RTOSAL_NO_WAIT` poll with
-  `RTOSAL_FLAGS_ALL | RTOSAL_FLAGS_CLEAR` that finds only half the bits, leaves them set.
-- **`*got` is `value & bits`** at the moment the condition held, before the clear; bits outside
-  `bits` never show in it.
+- A wait that fails clears nothing. For example, an `RTOSAL_NO_WAIT` poll with
+  `RTOSAL_FLAGS_ALL | RTOSAL_FLAGS_CLEAR` that finds only half the bits leaves them set.
+- `*got` shows the group's bits at the moment the wait succeeded, before the clear. It shows
+  only bits from `bits`.
 
-## The usable bits
+## Timeouts
 
-Each adapter has a mask of the bits a group can hold, `RTOSAL_<RTOS>_EVENT_FLAGS_BITS`. `set`,
-`clear` and `wait` return `false` for `bits` outside it, checked before the RTOS sees them.
+`ms` follows the rules of every call that waits. `RTOSAL_NO_WAIT` (0) checks once and doesn't
+wait. `RTOSAL_WAIT_FOREVER` waits until the bits are set. Any other value waits up to that many
+milliseconds, rounded up to whole ticks. [TIME.md](TIME.md#timeouts) has the details.
 
-| RTOS | `RTOSAL_<RTOS>_EVENT_FLAGS_BITS` |
-|---|---|
-| FreeRTOS | `0x00FFFFFF` with a 32-bit tick (ESP-IDF and most ports); `0x000000FF` with a 16-bit tick; `0xFFFFFFFF` with a 64-bit tick. FreeRTOS keeps an event group's top 8 bits for itself and asserts on them. |
-| CMSIS-RTOS2 | `0x7FFFFFFF` on RTX and Zephyr's layer, `0x00FFFFFF` elsewhere (CMSIS-FreeRTOS holds 24 bits); a build-wide definition of `RTOSAL_CMSIS_EVENT_FLAGS_BITS` sets it for another layer |
-| ThreadX, Zephyr, POSIX threads, Win32 | `0xFFFFFFFF`: all 32 |
+## Several waiters
 
-Bits 0 to 23 work everywhere but FreeRTOS with a 16-bit tick (bits 0 to 7).
+Without `RTOSAL_FLAGS_CLEAR`, a set wakes every waiter that it satisfies, on every RTOS.
 
-## Several waiters with RTOSAL_FLAGS_CLEAR
-
-Without `RTOSAL_FLAGS_CLEAR`, a set wakes every waiter it satisfies, on every RTOS. With it,
-when several threads wait for the same bits, the RTOSes differ:
-
-| RTOS | One set of the bits |
-|---|---|
-| FreeRTOS, CMSIS-FreeRTOS, ThreadX, Zephyr, Zephyr's CMSIS layer | releases every waiter it satisfies, then clears the bits |
-| RTX, POSIX threads, Win32 | releases the first waiter, which clears the bits as it takes them; the others wait on |
-
-Portable code doesn't rely on either: with `RTOSAL_FLAGS_CLEAR`, let one thread wait for each
-bit; for several waiters, wait without it and clear the bits yourself.
-
-## From an interrupt
-
-`event_flags_set_from_isr` exists on FreeRTOS, CMSIS-RTOS2, ThreadX and Zephyr (POSIX threads
-and Win32 have no interrupts).
-
-- **Deferred on FreeRTOS and CMSIS-FreeRTOS:** the set is queued to the timer task
-  (`xEventGroupSetBitsFromISR()`, through `xTimerPendFunctionCallFromISR()`), so the bits appear
-  when the timer task runs, not when the call returns. `true` means queued; `false` also when
-  the timer task's queue is full. It needs the timer task: on FreeRTOS `configUSE_TIMERS 1` and
-  `INCLUDE_xTimerPendFunctionCall 1`, without which it isn't declared; on CMSIS-FreeRTOS also
-  `configUSE_OS2_EVENTFLAGS_FROM_ISR 1`, without which it returns `false`.
-- **At once on RTX, ThreadX, Zephyr and Zephyr's CMSIS layer.**
-- On ThreadX and Zephyr, `event_flags_set`, `event_flags_clear` and `event_flags_get` may also
-  run in an interrupt (and in a ThreadX timer callback). Elsewhere everything but
-  `event_flags_set_from_isr` is for tasks, and `event_flags_wait` is for tasks everywhere.
+With `RTOSAL_FLAGS_CLEAR`, when several threads wait for the same bits, the RTOSes differ. Some
+let every waiter through and then clear the bits. Others let only the first one through. So
+with `RTOSAL_FLAGS_CLEAR`, let only one thread wait for each bit. If several threads must wait
+for the same bits, wait without it, and clear the bits yourself.
 
 ## Example
 
@@ -146,48 +113,82 @@ if (rtosal_zephyr_event_flags_wait(s_ev, EV_RX | EV_TX, RTOSAL_FLAGS_ANY | RTOSA
 }
 ```
 
+## Handles and memory
+
+| RTOS | Handle (`e`) | `storage` for `_create_static` |
+|---|---|---|
+| FreeRTOS | `EventGroupHandle_t` | `rtosal_freertos_event_flags_t` (`StaticEventGroup_t`) |
+| CMSIS-RTOS2 | `osEventFlagsId_t` | `cb_mem` of `cb_size` bytes |
+| ThreadX | `rtosal_threadx_event_flags_t *` | `rtosal_threadx_event_flags_t` (`TX_EVENT_FLAGS_GROUP`) |
+| Zephyr | `rtosal_zephyr_event_flags_t *` | `rtosal_zephyr_event_flags_t` (`struct k_event`) |
+| POSIX threads | `rtosal_pthread_event_flags_t *` | `rtosal_pthread_event_flags_t` (OpenRTOSAL's own) |
+| Win32 | `rtosal_win32_event_flags_t *` | `rtosal_win32_event_flags_t` (OpenRTOSAL's own) |
+
+On FreeRTOS, CMSIS-RTOS2, ThreadX and Zephyr, a group made with the RTOS's own call also works
+with these functions. On POSIX threads and Win32, a group must come from a create helper
+([CREATING_OBJECTS.md](CREATING_OBJECTS.md#what-must-come-from-the-helpers)).
+
+## The usable bits
+
+A group can't always hold all 32 bits. `RTOSAL_<RTOS>_EVENT_FLAGS_BITS` is the mask of the bits
+it can hold. `set`, `clear` and `wait` return `false` for any bit outside it.
+
+| RTOS | Usable bits | `RTOSAL_<RTOS>_EVENT_FLAGS_BITS` |
+|---|---|---|
+| FreeRTOS with a 32-bit tick (most ports) | 24 | `0x00FFFFFF` |
+| FreeRTOS with a 16-bit tick | 8 | `0x000000FF` |
+| FreeRTOS with a 64-bit tick | 32 | `0xFFFFFFFF` |
+| CMSIS-RTOS2 on RTX or Zephyr's layer | 31 | `0x7FFFFFFF` |
+| CMSIS-RTOS2 on other layers | 24 by default | `0x00FFFFFF` |
+| ThreadX, Zephyr, POSIX threads, Win32 | 32 | `0xFFFFFFFF` |
+
+Bits 0 to 23 work everywhere, except on FreeRTOS with a 16-bit tick (bits 0 to 7).
+
+## From an interrupt
+
+From an interrupt, use `event_flags_set_from_isr`. It exists on FreeRTOS, CMSIS-RTOS2, ThreadX
+and Zephyr.
+
+On FreeRTOS and CMSIS-FreeRTOS the set doesn't happen at once. It goes to the timer task, and
+the bits appear when that task runs. So `true` means the set is queued, and `false` can also
+mean that the queue is full. This needs the timer task. The settings are in
+[docs/freertos.md](docs/freertos.md#event-flags) and
+[docs/cmsis.md](docs/cmsis.md#event-flags). On the other RTOSes the bits are set at once.
+
+The other event-flag calls are for tasks. On ThreadX and Zephyr, `event_flags_set`,
+`event_flags_clear` and `event_flags_get` also work in an interrupt. `event_flags_wait` is for
+tasks on every RTOS.
+
 ## Ending a group
 
-End a group only when no task waits on it, with its own pair: `_delete_static` for
-`_create_static`, `_delete_heap` for `_create_heap`.
+Delete a group only when no task is waiting on it. Use the delete that matches the create:
+`_delete_static` for `_create_static`, `_delete_heap` for `_create_heap`.
 
-- **ThreadX, POSIX threads and Win32** return `false` while a thread waits on the group, and
-  end nothing. ThreadX also refuses a delete in `tx_application_define()`, in an interrupt and in
-  a timer callback.
-- **FreeRTOS, CMSIS-RTOS2 and Zephyr** can't tell, and end the group anyway: deleting a group a
-  task waits on is your error there. Zephyr's `_delete_static` has nothing to end and returns
-  `true`. CMSIS-FreeRTOS built with `heap_1` can't delete a group: both deletes return `false`.
+ThreadX, POSIX threads and Win32 refuse to delete a group while a thread waits on it. The
+delete then returns `false`. FreeRTOS, CMSIS-RTOS2 and Zephyr can't tell, and delete the group
+anyway.
 
 ## Per RTOS
 
-- **FreeRTOS:** event groups. `RTOSAL_FREERTOS_HAS_EVENT_FLAGS` is 1 unless the build sets
-  `configUSE_EVENT_GROUPS 0`; a build without `event_groups.c` must set it. The static helpers
-  also need `configSUPPORT_STATIC_ALLOCATION 1`, the heap ones
-  `configSUPPORT_DYNAMIC_ALLOCATION 1`; `event_flags_set_from_isr` also needs the timer task (above)
-  and isn't declared under the MPU wrappers. Forever waits wait again on `portMAX_DELAY`.
-- **CMSIS-RTOS2:** `osEventFlagsNew()` and the other `osEventFlags` calls. A build whose layer
-  has no event flags (CMSIS-FreeRTOS without `event_groups.c`) defines
-  `RTOSAL_CMSIS_NO_EVENT_FLAGS` for every file; then none of these functions is declared. On
-  Zephyr's layer heap groups come from a pool of `CONFIG_CMSIS_V2_EVT_FLAGS_MAX_COUNT` (5 by
-  default).
-- **ThreadX:** a `TX_EVENT_FLAGS_GROUP`; the wait is `tx_event_flags_get()`, whose clear is
-  part of the same call. Always declared.
-- **Zephyr:** a `k_event`. The functions need `CONFIG_EVENTS=y` and Zephyr 4.3 or later (the
-  clearing wait is `k_event_wait_safe()`, new in 4.3); the heap helpers also need Zephyr's heap
-  (`RTOSAL_ZEPHYR_HAS_HEAP`). `RTOSAL_WAIT_FOREVER` is `K_FOREVER`.
-- **POSIX threads and Win32:** OpenRTOSAL's own group (the bits under a lock, with a condition
-  variable that a set wakes every waiter on). It must come from the helpers.
+How each RTOS does event flags, with its settings and special cases:
 
-More in [docs/freertos.md](docs/freertos.md#event-flags),
-[docs/cmsis.md](docs/cmsis.md#event-flags), [docs/threadx.md](docs/threadx.md#event-flags),
-[docs/zephyr.md](docs/zephyr.md#event-flags), [docs/posix.md](docs/posix.md#event-flags) and
-[docs/win32.md](docs/win32.md#event-flags).
+- FreeRTOS: [docs/freertos.md](docs/freertos.md#event-flags)
+- CMSIS-RTOS2: [docs/cmsis.md](docs/cmsis.md#event-flags)
+- ThreadX: [docs/threadx.md](docs/threadx.md#event-flags)
+- Zephyr: [docs/zephyr.md](docs/zephyr.md#event-flags)
+- POSIX threads: [docs/posix.md](docs/posix.md#event-flags)
+- Win32: [docs/win32.md](docs/win32.md#event-flags)
 
 ## Thread flags
 
-Thread flags are bits that belong to one thread. Any thread (and on the RTOSes an interrupt)
-sets them with the thread's handle; the thread itself waits for them, clears them and reads
-them. They save a group per thread when the signals all go to one receiver.
+Thread flags are bits that belong to one thread. Each thread that OpenRTOSAL creates has its
+own.
+
+- Any thread can set them, with the thread's handle. On FreeRTOS, CMSIS-RTOS2, ThreadX and
+  Zephyr, an interrupt can too.
+- Only the thread itself waits for them, clears them and reads them.
+
+Use them when all the signals go to one thread. They save you a group for each thread.
 
 `t` is a thread from `rtosal_<rtos>_thread_create_static()` or `_create_heap()`
 ([THREADS.md](THREADS.md)).
@@ -200,70 +201,27 @@ them. They save a group per thread when the signals all go to one receiver.
 | `rtosal_<rtos>_thread_flags_clear(bits)` | clears the calling thread's `bits` | `true` when done; `false` for `bits` 0 or outside the usable bits, or in a thread OpenRTOSAL didn't create |
 | `rtosal_<rtos>_thread_flags_get()` | reads the calling thread's flags | the flags; 0 in a thread OpenRTOSAL didn't create |
 
-`mode`, `*got` and the timeout work as for event flags ([above](#waiting-the-modes)), and so do
-the two rules: without `RTOSAL_FLAGS_CLEAR` the bits stay set, so a second wait returns at once;
-a wait that fails clears nothing. Only the thread clears its own flags, so nothing set by
-others is lost between its check and its clear.
+The wait works like the event-flags wait, with the same [modes](#wait-modes), rules and
+[timeouts](#timeouts). Without `RTOSAL_FLAGS_CLEAR` the bits stay set, so a second wait returns
+at once. A wait that fails clears nothing. Only the thread clears its own flags, so no bit that
+another thread sets is lost between the thread's check and its clear.
+
+All 32 bits are usable (`RTOSAL_<RTOS>_THREAD_FLAGS_BITS` is `0xFFFFFFFF`), except on
+CMSIS-RTOS2. There, bit 31 is never a flag, and the wake keeps one bit for itself
+([below](#thread-flags-per-rtos)).
 
 ### Only threads OpenRTOSAL created
 
-Thread flags live in OpenRTOSAL's thread records, or in the RTOS's per-thread state of those
-threads. So:
+- `thread_flags_wait`, `_clear` and `_get` act on the calling thread. In any other thread they
+  return `false` or 0. That includes a thread made with the RTOS's own call, `main()` on the
+  hosts and on Zephyr, a timer's thread or callback, and `tx_application_define()`.
+- **Never call them from an interrupt.** On ThreadX they would act on the flags of the thread
+  that was interrupted.
+- `thread_flags_set` takes the thread's handle, so it works from any thread.
+  `thread_flags_set_from_isr` works from an interrupt.
+- Never set the flags of a deleted thread.
 
-- **`thread_flags_wait`, `_clear` and `_get` act on the calling thread**, and return `false`
-  (or 0) in any thread OpenRTOSAL didn't create: one made with the RTOS's own call, `main()` on
-  the hosts and on Zephyr, a timer's thread or callback, and `tx_application_define()`.
-- **Never call them from an interrupt.** Zephyr returns `false` or 0 there; on ThreadX they
-  would act on the interrupted thread's flags.
-- **They find the calling thread with `thread_self()`**
-  ([THREADS.md](THREADS.md#the-calling-thread-thread_self)). On FreeRTOS and CMSIS-RTOS2 that
-  costs a critical section (on CMSIS `osKernelLock()`) and a walk of the list of live threads
-  per call. On Zephyr they need `CONFIG_THREAD_CUSTOM_DATA`
-  (`RTOSAL_ZEPHYR_HAS_THREAD_FLAGS_SELF`).
-- **`thread_flags_set` takes the handle** and needs no calling thread: it works from any
-  thread, and `thread_flags_set_from_isr` from an interrupt. On POSIX threads, Win32 and Zephyr
-  a set still works on a thread that has ended but isn't deleted yet. Never set the flags of a
-  deleted thread.
-
-### The usable thread-flag bits
-
-| RTOS | `RTOSAL_<RTOS>_THREAD_FLAGS_BITS` |
-|---|---|
-| FreeRTOS | `0xFFFFFFFF` (a task notification's 32 bits) |
-| CMSIS-RTOS2 | `0x7FFFFFFF & ~RTOSAL_CMSIS_WAKE_FLAG`: bits 0 to 30 but the wake's (`0x7FFFFFFE` by default) |
-| ThreadX, Zephyr, POSIX threads, Win32 | `0xFFFFFFFF` |
-
-### Thread flags per RTOS
-
-- **FreeRTOS:** a task notification, `RTOSAL_FREERTOS_FLAGS_INDEX`, separate from the wake's
-  (`RTOSAL_FREERTOS_NOTIFY_INDEX`): the wake doesn't change the flags, and a set doesn't wake
-  `rtosal_freertos_wait()`. The index is `RTOSAL_FREERTOS_NOTIFY_INDEX + 1` (1 by default) unless
-  the build defines it, so thread flags need `configTASK_NOTIFICATION_ARRAY_ENTRIES` of 2 or more.
-  With the default index outside the array, thread flags aren't declared; an index the build
-  defines outside the array, or equal to the wake's, is an `#error`. **ESP-IDF's array has 1
-  entry by default:** set `CONFIG_FREERTOS_TASK_NOTIFICATION_ARRAY_ENTRIES` to 2 or more for
-  thread flags. Don't use that notification of an OpenRTOSAL thread for anything else. Thread
-  flags exist where OpenRTOSAL's threads do (`RTOSAL_FREERTOS_HAS_THREAD`).
-- **CMSIS-RTOS2:** the layer's thread flags (`osThreadFlagsSet()` and the others). The wake
-  shares them: **`RTOSAL_CMSIS_WAKE_FLAG` is reserved** for it (0x1 by default; a single bit
-  below bit 31, or the build stops with an `#error`). A set of it returns `false`, since it would
-  wake `rtosal_cmsis_wait()` for nothing, and `get` and `*got` never show it. Bit 31 is never a
-  flag on any layer. Thread flags go with the threads (`RTOSAL_CMSIS_NO_THREADS` drops both), and
-  on Zephyr's layer they need Zephyr 4.2 or later.
-- **ThreadX:** a `TX_EVENT_FLAGS_GROUP` in each thread's record, created before the thread
-  first runs, so flags set in `tx_application_define()` right after the create are seen.
-  `thread_flags_set` and `_set_from_isr` may run in threads, interrupts, timer callbacks and
-  `tx_application_define()`.
-- **Zephyr:** a `k_event` in each thread's record. The functions need `CONFIG_EVENTS=y` and
-  Zephyr 4.3 or later; `wait`, `clear` and `get` also need `CONFIG_THREAD_CUSTOM_DATA`.
-  `set` and `set_from_isr` may run in an interrupt.
-- **POSIX threads and Win32:** the flags in the thread's record, under a lock with a condition
-  variable.
-
-On ThreadX, Zephyr and the hosts the flags make the thread record larger
-([THREADS.md](THREADS.md#records-stacks-and-memory)).
-
-### A thread-flags example
+### Example
 
 A worker that handles data until it is told to stop:
 
@@ -302,3 +260,18 @@ if ((t != NULL) && rtosal_pthread_thread_join(t))
   (void)rtosal_pthread_thread_delete_heap(t);
 }
 ```
+
+## Thread flags per RTOS
+
+How each RTOS does thread flags, with its settings and limits. Each page's "What's available"
+lists the macros `RTOSAL_<RTOS>_HAS_THREAD_FLAGS`, `_THREAD_FLAGS_SELF` and
+`_THREAD_FLAGS_FROM_ISR`, which are 1 where the functions exist.
+
+- FreeRTOS: [docs/freertos.md](docs/freertos.md#thread-flags). Thread flags use a task
+  notification of their own, `RTOSAL_FREERTOS_FLAGS_INDEX`. Don't use it for anything else.
+- CMSIS-RTOS2: [docs/cmsis.md](docs/cmsis.md#thread-flags). The wake uses one thread flag,
+  `RTOSAL_CMSIS_WAKE_FLAG` (`0x1` by default). Don't use that bit: a set of it returns `false`.
+- ThreadX: [docs/threadx.md](docs/threadx.md#thread-flags)
+- Zephyr: [docs/zephyr.md](docs/zephyr.md#thread-flags)
+- POSIX threads: [docs/posix.md](docs/posix.md#thread-flags)
+- Win32: [docs/win32.md](docs/win32.md#thread-flags)

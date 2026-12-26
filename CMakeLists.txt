@@ -133,6 +133,25 @@ if(RTOSAL_BUILD_TESTS)
     add_test(NAME test_rtosal_threads COMMAND test_rtosal_threads)
     set_tests_properties(test_rtosal_threads PROPERTIES TIMEOUT 120)
 
+    # The POSIX mutex at the C library's cap of recursive locks, with the pthread mutex calls
+    # wrapped by GNU ld's --wrap: so on Linux only.
+    if((RTOSAL_HOST_ADAPTER STREQUAL "rtosal_pthread") AND (CMAKE_SYSTEM_NAME STREQUAL "Linux"))
+      add_executable(test_rtosal_mutex_cap tests/test_rtosal_mutex_cap.c)
+      target_link_libraries(test_rtosal_mutex_cap PRIVATE rtosal_pthread)
+      target_link_options(test_rtosal_mutex_cap PRIVATE -Wl,--wrap=pthread_mutex_trylock
+                          -Wl,--wrap=pthread_mutex_lock -Wl,--wrap=pthread_mutex_unlock)
+      set_target_properties(test_rtosal_mutex_cap PROPERTIES
+        C_STANDARD 99
+        C_STANDARD_REQUIRED ON
+        C_EXTENSIONS OFF)
+      target_compile_options(test_rtosal_mutex_cap PRIVATE -Wall -Wextra -Wpedantic -Wshadow
+                                                           -Wconversion -Wundef
+                                                           -Wstrict-prototypes
+                                                           -Wmissing-prototypes -Werror)
+      add_test(NAME test_rtosal_mutex_cap COMMAND test_rtosal_mutex_cap)
+      set_tests_properties(test_rtosal_mutex_cap PROPERTIES TIMEOUT 30)
+    endif()
+
     # The headers in C++: the helpers' objects pass to the waits and the hook types without a
     # cast. Compiled, never linked. Only here is C++ needed (a project that adds OpenRTOSAL
     # isn't asked for a C++ compiler).

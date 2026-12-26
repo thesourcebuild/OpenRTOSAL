@@ -1,13 +1,17 @@
 # Queues
 
-A queue holds up to `length` items of `item_size` bytes each. Items are copied in and out by
-value, first in first out. One task (or an interrupt) sends, another receives; a receiver
-can wait for an item, and a sender can wait for room. Back to the [README](README.md).
+A queue passes items from one task to another. It holds up to `length` items of `item_size`
+bytes each. Send copies an item in at the back. Receive copies the oldest item out and takes
+it off the queue. So items come out in the order they went in.
+
+A receiver can wait for an item, and a sender can wait for room. An interrupt can send too.
+
+The [README](README.md) lists the other topics.
 
 ## The functions
 
-`<rtos>` is `freertos`, `cmsis`, `threadx`, `zephyr`, `pthread` or `win32`; `q` is the queue
-a create helper returned.
+`<rtos>` is `freertos`, `cmsis`, `threadx`, `zephyr`, `pthread` or `win32`. `q` is the queue
+you got from a create helper.
 
 | Function | What it does | Returns |
 |---|---|---|
@@ -24,38 +28,35 @@ a create helper returned.
 | `rtosal_<rtos>_queue_wake(arg)` | the queue wake, a wake hook: sends `arg->item` to `arg->queue` without waiting ([below](#the-queue-wake)) | nothing |
 | `rtosal_freertos_queue_wake_from_isr(arg)` | the queue wake from an interrupt, FreeRTOS only | nothing |
 
-A NULL `q` or `item` makes send, send from an interrupt, receive and peek return `false`
-(and `queue_count` return 0), checked before the RTOS sees it.
+A NULL `q` or `item` makes send, receive and peek return `false`, and `queue_count` return 0.
 
-Two arguments differ from this table:
+Two adapters take different arguments:
 
-- **CMSIS-RTOS2's `_create_static` takes its control block and its items as buffers with
-  sizes:** `rtosal_cmsis_queue_create_static(cb_mem, cb_size, mq_mem, mq_size, item_size,
-  length)`.
-- **ThreadX's `_create_heap` takes the byte pool first:**
-  `rtosal_threadx_queue_create_heap(pool, item_size, length)`.
+- CMSIS-RTOS2: `rtosal_cmsis_queue_create_static(cb_mem, cb_size, mq_mem, mq_size, item_size,
+  length)`. The control block and the items are two buffers, each with its size.
+- ThreadX: `rtosal_threadx_queue_create_heap(pool, item_size, length)`. The first argument is
+  the byte pool.
+
+`item_size` and `length` are `uint32_t`. A create returns NULL if either is 0, or if `storage`
+or `buffer` is NULL. `item_size * length` must also fit in `uint32_t`. The create checks this
+before it allocates anything. So a size that is too big gives NULL, never a queue that is too
+small for its items. Each RTOS adds its own limits, which its `docs/<rtos>.md` page lists.
 
 Not every adapter has every function:
 
-- **`queue_send_from_isr`:** FreeRTOS, CMSIS-RTOS2, ThreadX and Zephyr. POSIX threads and
-  Win32 have no interrupts.
-- **`queue_peek`:** FreeRTOS, Zephyr, POSIX threads and Win32. CMSIS-RTOS2 and ThreadX have
-  no peek, so `rtosal_cmsis_queue_peek` and `rtosal_threadx_queue_peek` don't exist.
-- **`rtosal_freertos_queue_wake_from_isr`:** FreeRTOS only. On CMSIS-RTOS2, ThreadX and
-  Zephyr, `queue_wake` itself may run in an interrupt.
-- **The create helpers, where the configuration allows:** on FreeRTOS,
-  `rtosal_freertos_queue_create_static` and its delete need
-  `configSUPPORT_STATIC_ALLOCATION 1` (`RTOSAL_FREERTOS_HAS_QUEUE_STATIC`), and
-  `rtosal_freertos_queue_create_heap` and its delete need
-  `configSUPPORT_DYNAMIC_ALLOCATION 1` (`RTOSAL_FREERTOS_HAS_QUEUE_HEAP`). On Zephyr,
-  `rtosal_zephyr_queue_create_heap` and its delete need the heap (`RTOSAL_ZEPHYR_HAS_HEAP`,
-  [CREATING_OBJECTS.md](CREATING_OBJECTS.md)). On the other adapters they always exist.
+- `queue_send_from_isr` exists only on FreeRTOS, CMSIS-RTOS2, ThreadX and Zephyr. POSIX
+  threads and Win32 have no interrupts.
+- `queue_peek` exists only on FreeRTOS, Zephyr, POSIX threads and Win32. CMSIS-RTOS2 and
+  ThreadX have no peek.
+- `rtosal_freertos_queue_wake_from_isr` exists only on FreeRTOS. On CMSIS-RTOS2, ThreadX and
+  Zephyr, plain `queue_wake` also works in an interrupt.
 
-A function that doesn't exist isn't declared: calling it is an error with GCC 14+, Clang 16+
-and C++; elsewhere (older GCC or Clang, MSVC compiling C) a warning ("implicit
-declaration") and then a link error.
+On FreeRTOS and Zephyr, some create helpers depend on your configuration. Each `docs/<rtos>.md`
+page lists which.
 
-## A queue in your memory
+## Examples
+
+A queue in your memory, on FreeRTOS:
 
 ```c
 typedef struct { uint8_t kind; uint32_t value; } msg_t;
@@ -91,7 +92,7 @@ if (rtosal_freertos_queue_receive(q, &m, RTOSAL_WAIT_FOREVER))
 
 When nothing uses the queue any more: `(void)rtosal_freertos_queue_delete_static(q);`.
 
-## A queue the helper allocates
+A queue with its memory from the helper, on Zephyr:
 
 ```c
 rtosal_zephyr_queue_t *q = rtosal_zephyr_queue_create_heap(sizeof(msg_t), 8U);
@@ -107,89 +108,36 @@ if (q != NULL)
 }
 ```
 
-## The memory each RTOS needs
+## Handles and memory
 
-| RTOS | Handle (`q`) | Control block | Items |
-|---|---|---|---|
-| FreeRTOS | `QueueHandle_t` | `rtosal_freertos_queue_t` | `uint8_t` array of `item_size * length` bytes |
-| CMSIS-RTOS2 | `osMessageQueueId_t` | `cb_mem`, `cb_size` bytes | `mq_mem`, `mq_size` bytes (below) |
-| ThreadX | `rtosal_threadx_queue_t *` | `rtosal_threadx_queue_t` | `ULONG` array of `RTOSAL_THREADX_QUEUE_WORDS(item_size, length)` words |
-| Zephyr | `rtosal_zephyr_queue_t *` | `rtosal_zephyr_queue_t` | `item_size * length` bytes, any alignment |
-| POSIX threads | `rtosal_pthread_queue_t *` | `rtosal_pthread_queue_t` | `item_size * length` bytes |
-| Win32 | `rtosal_win32_queue_t *` | `rtosal_win32_queue_t` | `item_size * length` bytes |
+| RTOS | Handle (`q`) | Control block | Items | `_create_heap` allocates from |
+|---|---|---|---|---|
+| FreeRTOS | `QueueHandle_t` | `rtosal_freertos_queue_t` | `uint8_t` array of `item_size * length` bytes | FreeRTOS's heap |
+| CMSIS-RTOS2 | `osMessageQueueId_t` | `cb_mem`, `cb_size` bytes | `mq_mem`, `mq_size` bytes | the layer |
+| ThreadX | `rtosal_threadx_queue_t *` | `rtosal_threadx_queue_t` | `ULONG` array of `RTOSAL_THREADX_QUEUE_WORDS(item_size, length)` words | the byte pool you pass |
+| Zephyr | `rtosal_zephyr_queue_t *` | `rtosal_zephyr_queue_t` | `item_size * length` bytes, any alignment | Zephyr's system heap |
+| POSIX threads | `rtosal_pthread_queue_t *` | `rtosal_pthread_queue_t` | `item_size * length` bytes | `malloc()` |
+| Win32 | `rtosal_win32_queue_t *` | `rtosal_win32_queue_t` | `item_size * length` bytes | `malloc()` |
 
-The `_create_heap` helpers allocate both parts: FreeRTOS from its heap (`xQueueCreate()`),
-CMSIS-RTOS2 from the layer (`osMessageQueueNew()`), ThreadX from the pool you pass (one
-block), Zephyr from its system heap (one `k_malloc()`), POSIX threads and Win32 with one
-`malloc()`.
-
-## Sizes and their limits
-
-On every RTOS:
-
-- `item_size` and `length` are `uint32_t`. 0 for either, or a NULL `storage` or `buffer`,
-  gives NULL.
-- `item_size * length` must fit in `uint32_t` (for `_create_heap`, together with the control
-  block, except on CMSIS-RTOS2, where the layer allocates that). This is checked in 64-bit
-  arithmetic before anything is allocated, so a size that would wrap gives NULL instead of a
-  queue too small for its items.
-
-Each RTOS adds its own limits; anything outside them gives NULL:
-
-- **FreeRTOS:** `item_size` and `length` must each fit `UBaseType_t` (8 or 16 bits on some
-  ports), and the sizes must also fit `size_t`.
-- **CMSIS-RTOS2, `_create_static`:** `mq_size` must be at least `item_size * length`. Under
-  `RTOSAL_CMSIS_RTX` it must also be at least `osRtxMessageQueueMemSize(length, item_size)`,
-  RTX's own layout, which is larger: give RTX that much. (The layers do check `mq_size`, but
-  with a 32-bit product that can wrap, so the adapter checks first.) `cb_size` is in the
-  table in [CREATING_OBJECTS.md](CREATING_OBJECTS.md). RTX 5.9.1 refuses an `mq_mem` that
-  isn't 4-byte aligned; CMSIS-FreeRTOS needs `configSUPPORT_STATIC_ALLOCATION 1`.
-
-  ```c
-  /* 8 items of 4 bytes on RTX, with RTOSAL_CMSIS_RTX defined. On Zephyr's layer:
-   * struct cmsis_rtos_msgq_cb, and mq_mem of 8 * 4 bytes. */
-  static osRtxMessageQueue_t s_q_cb;
-  static uint32_t s_q_mem[osRtxMessageQueueMemSize(8U, 4U) / 4U];
-  osMessageQueueId_t q = rtosal_cmsis_queue_create_static(&s_q_cb, sizeof(s_q_cb), s_q_mem,
-                                                          sizeof(s_q_mem), 4U, 8U);
-  ```
-
-- **CMSIS-RTOS2, `_create_heap`:** it calls `osMessageQueueNew(length, item_size, NULL)`.
-  Under `RTOSAL_CMSIS_RTX`, RTX's rounded-up size must also fit in `uint32_t`. On Zephyr's
-  layer the items come from Zephyr's heap and must fit
-  `CONFIG_CMSIS_V2_MSGQ_MAX_DYNAMIC_SIZE`, which is 0 by default: heap queues give NULL
-  until you raise it (the adapter checks first; the layer would assert). The queues
-  themselves come from a pool of `CONFIG_CMSIS_V2_MSGQ_MAX_COUNT` (5 by default); when it is
-  used up, a create waits up to 100 ms and then gives NULL.
-- **ThreadX:** ThreadX moves whole `ULONG` words, 1 to `TX_QUEUE_MESSAGE_MAX_SIZE` of them
-  per item (16 unless the build defines it). The adapter rounds `item_size` up to words, so
-  any `item_size` from 1 to `TX_QUEUE_MESSAGE_MAX_SIZE * sizeof(ULONG)` bytes works (64 with
-  a 32-bit `ULONG`). The buffer's words times `sizeof(ULONG)` (for `_create_heap`, plus the
-  control block) must fit in `ULONG`. Each send and receive copies the item through a buffer
-  of `TX_QUEUE_MESSAGE_MAX_SIZE` `ULONG`s on the caller's stack (64 bytes by default, with a
-  32-bit `ULONG`): count it in the stack's size.
-- **Zephyr:** nothing more. The static buffer needs no alignment.
-- **POSIX threads and Win32:** nothing more.
+On CMSIS-RTOS2, `mq_size` must be at least `item_size * length`, and RTX needs more.
+[docs/cmsis.md](docs/cmsis.md#queues) shows how much. The `cb_size` each layer needs is in
+[CREATING_OBJECTS.md](CREATING_OBJECTS.md).
 
 ## Timeouts
 
-`queue_send` and `queue_receive` take a timeout `ms` in milliseconds, by the rules every call
-that waits follows ([TIME.md](TIME.md#timeouts)):
+`queue_send` and `queue_receive` wait up to `ms`:
 
-- **`RTOSAL_NO_WAIT` (0):** don't wait: try once and return.
-- **`RTOSAL_WAIT_FOREVER` (`0xFFFFFFFF`):** wait until done.
-- **Any other value:** rounded up to the RTOS's ticks, at least one, and capped at the longest
-  finite timeout the RTOS has, so it never turns into "forever".
+- `RTOSAL_NO_WAIT` (0) tries once and doesn't wait.
+- `RTOSAL_WAIT_FOREVER` waits until it can send or receive.
+- Any other value waits up to that many milliseconds, rounded up to whole ticks.
 
-What "forever" is on each RTOS, the longest finite wait, and each RTOS's own points are in
-[TIME.md](TIME.md#timeouts). Two of them concern queues most: on Zephyr a reset of the queue
-ends a wait on it, even a forever one, with `false` ([below](#resetting-a-queue)); and on
-ThreadX a send or receive that would wait is refused in `tx_application_define()`
-([Per RTOS](#per-rtos)).
+[TIME.md](TIME.md#timeouts) has what "forever" means on each RTOS, and the longest wait. On
+Zephyr, a reset of the queue ends a wait on it with `false`, even a forever one
+([Resetting a queue](#resetting-a-queue)).
 
-**`rtosal_<rtos>_wait()` keeps its own rules:** there 0 still sleeps one tick (a millisecond
-on the hosts), so a poll loop never spins. So, when a library's poll returns 0 ("poll me again
-now"):
+The wait of the three functions, `rtosal_<rtos>_wait()`, is different. There 0 still sleeps
+one tick (a millisecond on the hosts), so a poll loop never spins. So when a library's poll
+returns 0 ("poll me again now"):
 
 ```c
 (void)rtosal_freertos_wait(lib_poll());                  /* sleeps one tick */
@@ -198,40 +146,33 @@ now"):
 
 ## Interrupts
 
-Only these may run in an interrupt:
+From an interrupt, use only these:
 
-- `queue_send_from_isr`, on FreeRTOS, CMSIS-RTOS2, ThreadX and Zephyr;
-- `rtosal_freertos_queue_wake_from_isr`;
-- `queue_wake` on CMSIS-RTOS2, ThreadX and Zephyr.
+- `queue_send_from_isr`, on FreeRTOS, CMSIS-RTOS2, ThreadX and Zephyr.
+- The queue wake: `rtosal_freertos_queue_wake_from_isr` on FreeRTOS, and plain `queue_wake` on
+  CMSIS-RTOS2, ThreadX and Zephyr.
 
-Everything else is for tasks: `queue_send`, `queue_receive`, `queue_peek`, `queue_count`,
-`queue_reset`, the create helpers and the deletes, and on FreeRTOS
-`rtosal_freertos_queue_wake`. On Zephyr a send that would wait, made from an interrupt, hits
-a kernel assert. On FreeRTOS the `_from_isr` calls request a context switch with
-`portYIELD_FROM_ISR()` before the interrupt returns: right on the Cortex-M, Xtensa and
-RISC-V ports; check the port's documentation on others.
+Everything else is for tasks only. On FreeRTOS, that includes plain
+`rtosal_freertos_queue_wake`.
 
 ## The queue wake
 
-A task that waits for its own messages in `queue_receive` may also need to be woken by a
-library that sees events. The queue wake does both: it has the shape of a wake hook
-(`rtosal_wake_fn_t`), so you hand it to the library's set-wake call, and when the library
-wakes it, it sends an item of your choice to the queue. The receive then returns, and the
-task polls the library.
+Sometimes a task waits in `queue_receive` for its own messages, and a library must also be
+able to wake it. The queue wake does both. It is a wake hook (`rtosal_wake_fn_t`), so you give
+it to the library's set-wake call. When the library wakes it, it sends an item of your choice
+to the queue. The receive then returns, and the task polls the library.
 
-It takes an `rtosal_<rtos>_queue_wake_t`, which holds the queue and the item to send:
+The queue wake takes an `rtosal_<rtos>_queue_wake_t`. It holds the queue and the item to send:
 
 ```c
 typedef struct { QueueHandle_t queue; const void *item; } rtosal_freertos_queue_wake_t;
 ```
 
-On the other adapters `queue` has that adapter's queue handle type: `osMessageQueueId_t` in
-`rtosal_cmsis_queue_wake_t`, `rtosal_threadx_queue_t *` in `rtosal_threadx_queue_wake_t`,
-`rtosal_zephyr_queue_t *` in `rtosal_zephyr_queue_wake_t`, `rtosal_pthread_queue_t *` in
-`rtosal_pthread_queue_wake_t`, and `rtosal_win32_queue_t *` in `rtosal_win32_queue_wake_t`.
+On the other adapters, `queue` has that adapter's handle type, from the table in
+[Handles and memory](#handles-and-memory).
 
-An example with a library `lib` whose `lib_set_wake(fn, arg)` takes a wake hook and whose
-`lib_poll()` does its work and returns the milliseconds until it needs polling again:
+An example with a library `lib`. `lib_set_wake(fn, arg)` takes a wake hook. `lib_poll()` does
+the library's work and returns the milliseconds until it needs polling again.
 
 ```c
 enum { MSG_POLL, MSG_DATA };
@@ -269,83 +210,46 @@ static void worker_task(void *arg)
 }
 ```
 
-Other tasks send `MSG_DATA` items to the same queue with `rtosal_freertos_queue_send()`.
-Where the library's hook runs in an interrupt, give it `rtosal_freertos_queue_wake_from_isr`
-instead (FreeRTOS only; on CMSIS-RTOS2, ThreadX and Zephyr `queue_wake` serves both).
+Other tasks send `MSG_DATA` items to the same queue with `rtosal_freertos_queue_send()`. If the
+library's hook runs in an interrupt, give it `rtosal_freertos_queue_wake_from_isr` instead. On
+CMSIS-RTOS2, ThreadX and Zephyr, `queue_wake` works in both.
 
 The rules:
 
-- **Keep the `rtosal_<rtos>_queue_wake_t` and its item alive** while a library holds the
-  hook. The item has the queue's `item_size`.
-- **When the queue is full, the wake's item is dropped**: the wake sends without waiting.
-  Nothing is lost if the receiver treats any received item as a reason to poll the library,
-  as the loop above does. If the queue carries only wakes, one is then already waiting; if
-  it is shared with the task's own messages, the task is busy with them and polls after
-  each.
-- **Queue wakes pile up**, up to `length`: each wake sends one item. (The wake of the three
-  functions doesn't pile up: five wakes before a wait end that one wait, and the next wait
-  sleeps.)
-- **A NULL `arg`, `arg->queue` or `arg->item` makes the queue wake do nothing.**
-- **Before ending the queue,** have the library let go of the hook.
+- Keep the `rtosal_<rtos>_queue_wake_t` and its item alive while a library holds the hook. The
+  item has the queue's `item_size`.
+- The wake sends without waiting. When the queue is full, the wake's item is dropped. Nothing
+  is lost if the task polls the library after every item it receives, as the loop above does.
+  A full queue means items are already waiting, and the task polls after each one.
+- Queue wakes pile up, up to `length`. Each wake sends one item. The wake of the three
+  functions is different: several wakes before a wait end only that one wait, and the next
+  wait sleeps.
+- A NULL `arg`, `arg->queue` or `arg->item` makes the queue wake do nothing.
+- Before you end the queue, make the library let go of the hook.
 
 ## Resetting a queue
 
-`queue_reset` empties the queue. **Reset only when no task is blocked sending to it.**
-Otherwise the RTOSes differ:
+`queue_reset` empties the queue. **Reset only when no task is blocked sending to it.** If one
+is, each RTOS treats it differently. On ThreadX, for example, its send returns `true`, but its
+item is thrown away.
 
-- **FreeRTOS** wakes one blocked sender, which then sends into the emptied queue.
-- **CMSIS-RTOS2:** RTX may put the blocked senders' items into the emptied queue; Zephyr's
-  layer wakes them with an error.
-- **ThreadX** (`tx_queue_flush()`) resumes the blocked senders with success and throws their
-  items away: their send returns `true`, and the item is lost.
-- **Zephyr** (`k_msgq_purge()`) wakes every thread blocked on the queue, senders and receivers
-  alike (a `k_msgq` has one wait queue): their calls return `false`, also with
-  `RTOSAL_WAIT_FOREVER`. So on Zephyr reset only when no thread waits on the queue at all.
-- **POSIX threads and Win32** wake the blocked senders, which then send into the emptied
-  queue, and their sends return `true`.
+On Zephyr, reset only when no thread waits on the queue at all. A reset there wakes every
+thread that waits on the queue, senders and receivers. Their calls return `false`, even with
+`RTOSAL_WAIT_FOREVER`.
 
 ## Ending a queue
 
-**End a queue only when no task is blocked on it** (sending or receiving), **and every
-library holding a queue wake on it has let go.** End it with its own pair: `_delete_static`
-for `_create_static`, `_delete_heap` for `_create_heap`. What each RTOS does otherwise:
-
-- **FreeRTOS:** deleting a queue a task waits on is undefined.
-- **CMSIS-RTOS2:** CMSIS-FreeRTOS built with `heap_1` can't delete a queue: both deletes
-  return `false` there.
-- **ThreadX:** in `tx_application_define()` the delete is refused (`false`, nothing freed),
-  as long as ThreadX's error checking is on. After `_delete_static`, a call on that queue
-  returns `false` (`queue_count` 0).
-- **Zephyr:** the delete returns `false` while a thread waits on the queue (nothing is
-  freed). That is one of Zephyr's runtime checks (`CHECKIF`): with
-  `CONFIG_ASSERT_ON_ERRORS` it asserts instead, and with `CONFIG_NO_RUNTIME_CHECKS` it is
-  skipped. Without `CONFIG_KERNEL_MEM_POOL`, `rtosal_zephyr_queue_delete_static` can't check
-  and returns `true`.
-- **POSIX threads and Win32:** the delete returns `false` while a thread waits on the queue.
-  After a delete, a call on a queue in your memory returns `false` (`queue_count` 0), in
-  practice: it checks a value in the queue's first 4 bytes, which a deleted queue no longer
-  holds. After `_delete_heap` the memory is gone: using the queue then is a use-after-free.
+End a queue only when no task is blocked on it, sending or receiving. Every library that holds
+a queue wake on it must also have let go. Use the delete that matches the create:
+`_delete_static` for `_create_static`, `_delete_heap` for `_create_heap`.
 
 ## Per RTOS
 
-- **FreeRTOS:** `xQueueCreateStatic()`, `xQueueCreate()`, `xQueueSend()`,
-  `xQueueSendFromISR()`, `xQueueReceive()`, `xQueuePeek()`, `uxQueueMessagesWaiting()`,
-  `xQueueReset()`, `vQueueDelete()`. Any `QueueHandle_t` works, however it was made.
-- **CMSIS-RTOS2:** `osMessageQueueNew()`, `osMessageQueuePut()` (priority 0),
-  `osMessageQueueGet()`, `osMessageQueueGetCount()`, `osMessageQueueReset()`,
-  `osMessageQueueDelete()`. No peek. With RTX's `OS_OBJ_PTR_CHECK`, control blocks must lie
-  in RTX's own memory sections, so `rtosal_cmsis_queue_create_static` gives NULL there.
-- **ThreadX:** `tx_queue_create()`, `tx_queue_send()`, `tx_queue_receive()`,
-  `tx_queue_info_get()` (the count), `tx_queue_flush()`, `tx_queue_delete()`. No peek. The
-  queue must come from the helpers: its record also holds the item size. The creates also work
-  in `tx_application_define()`; the deletes only in threads. In
-  `tx_application_define()` a send or receive that would wait is refused (`false`), as long
-  as ThreadX's error checking is on; a build that defines `TX_DISABLE_ERROR_CHECKING` loses
-  that check, and such a call is then undefined there and in an interrupt: don't make it.
-- **Zephyr:** a `k_msgq`: `k_msgq_init()`, `k_msgq_put()`, `k_msgq_get()`, `k_msgq_peek()`,
-  `k_msgq_num_used_get()`, `k_msgq_purge()`, `k_msgq_cleanup()`. The heap queue is one
-  `k_malloc()` for the `k_msgq` and its items, then `k_msgq_init()`. With `CONFIG_USERSPACE`
-  it is for kernel-mode threads only. Any `k_msgq` works, however it was made.
-- **POSIX threads and Win32:** OpenRTOSAL's own queue (a ring of items, guarded by a mutex,
-  with a condition variable for "not empty" and one for "not full"). It must come from the
-  helpers.
+How each RTOS does queues, with its limits and special cases:
+
+- FreeRTOS: [docs/freertos.md](docs/freertos.md#queues)
+- CMSIS-RTOS2: [docs/cmsis.md](docs/cmsis.md#queues)
+- ThreadX: [docs/threadx.md](docs/threadx.md#queues)
+- Zephyr: [docs/zephyr.md](docs/zephyr.md#queues)
+- POSIX threads: [docs/posix.md](docs/posix.md#queues)
+- Win32: [docs/win32.md](docs/win32.md#queues)

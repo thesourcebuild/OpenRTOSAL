@@ -197,7 +197,8 @@ always running.
 
 **Zephyr's 32-bit timeouts.** With `CONFIG_TIMEOUT_64BIT=n`, Zephyr adds a timeout's ticks to
 its clock in 32 bits and keeps a signed difference: a long timeout can wrap negative, and on
-Zephyr 4.5.1 it then never expires and stalls every later timeout. So on
+Zephyr 4.5.1 it then never expires and stalls every later timeout (on some other versions it
+ends at once instead). So on
 Zephyr's layer with 32-bit timeouts the adapter caps every finite wait at `INT32_MAX / 2`
 ticks and refuses a timer period above it. At 100 Hz no millisecond value reaches that cap;
 at 10 kHz one of about 29.8 hours does. With 64-bit timeouts (Zephyr's default) the cap is
@@ -324,6 +325,7 @@ Shared rules: [CREATING_OBJECTS.md](../CREATING_OBJECTS.md).
 
 - Both creators ask for priority inheritance (`osMutexPrioInherit`); the recursive ones add
   `osMutexRecursive`. CMSIS-FreeRTOS needs `configUSE_RECURSIVE_MUTEXES 1` for them.
+- Lock is `osMutexAcquire()`, and unlock is `osMutexRelease()`.
 - A recursive mutex nests up to `osRtxMutexLockLimit` (255) deep on RTX; elsewhere as the
   layer allows.
 - **A plain mutex locked again by its owner:** RTX and CMSIS-FreeRTOS wait until the timeout
@@ -341,6 +343,7 @@ Shared rules: [MUTEXES.md](../MUTEXES.md).
 
 ## Semaphores
 
+- Create is `osSemaphoreNew(max, initial, attr)`, and take is `osSemaphoreAcquire()`.
 - Give is `osSemaphoreRelease()`: false at the maximum (`osErrorResource`).
   `rtosal_cmsis_semaphore_give_from_isr` is the same call, which CMSIS allows in an
   interrupt.
@@ -370,6 +373,10 @@ Shared rules: [SEMAPHORES.md](../SEMAPHORES.md).
   you raise it. The adapter checks first, because the layer would assert.
 - `rtosal_cmsis_queue_send_from_isr` and the queue wake are `osMessageQueuePut()` with
   timeout 0, which CMSIS allows in an interrupt.
+- The queue wake takes an `rtosal_cmsis_queue_wake_t`. Its `queue` is an `osMessageQueueId_t`,
+  and its `item` a `const void *`.
+- Receive is `osMessageQueueGet()`. The count is `osMessageQueueGetCount()`, reset is
+  `osMessageQueueReset()`, and delete is `osMessageQueueDelete()`.
 - **Reset** only when no thread is blocked sending: RTX may then put their items into the
   emptied queue, and Zephyr's layer wakes them with an error.
 
@@ -446,8 +453,19 @@ Shared rules: [QUEUES.md](../QUEUES.md).
   - A static stack comes from `K_THREAD_STACK_DEFINE()`, with `K_THREAD_STACK_SIZEOF()` as
     its size (guard and MPU alignment), because `osThreadNew()` hands it straight to
     `k_thread_create()`. Pass it as `uint64_t *` through a `void *` variable: GCC warns on
-    any cast from Zephyr's packed stack element, even through `(void *)`. It may be at most
-    `CONFIG_CMSIS_V2_THREAD_MAX_STACK_SIZE`, else NULL (the layer would assert).
+    any cast from Zephyr's packed stack element, even through `(void *)`
+    (`-Waddress-of-packed-member`). It may be at most
+    `CONFIG_CMSIS_V2_THREAD_MAX_STACK_SIZE`, else NULL (the layer would assert):
+
+    ```c
+    K_THREAD_STACK_DEFINE(s_stack, 1024);
+    static rtosal_cmsis_thread_storage_t s_worker;
+    void *stack = s_stack;
+    rtosal_cmsis_thread_t *t = rtosal_cmsis_thread_create_static(
+        &s_worker, (uint64_t *)stack, K_THREAD_STACK_SIZEOF(s_stack), worker, NULL,
+        osPriorityNormal, "worker");
+    ```
+
   - A heap thread's stack is always `CONFIG_CMSIS_V2_THREAD_DYNAMIC_STACK_SIZE` bytes (512
     by default): the layer ignores the size asked for, so a larger `stack_bytes` gives NULL.
   - At most `CONFIG_CMSIS_V2_THREAD_DYNAMIC_MAX_COUNT` heap threads can ever be made (0 by
@@ -482,9 +500,11 @@ Shared rules: [THREADS.md](../THREADS.md).
   default; 500, 250, 200, 100 Hz), it is `ticks * (1000 / rate)`, exact modulo 2^32. At other
   rates (1024 Hz, or above 1 kHz) it is exact until the 32-bit tick count wraps, every 2^32
   ticks, and then jumps. Its resolution is one tick.
+  At 1024 Hz that jump comes about every 48.5 days.
 - **Zephyr's layer:** `rtosal_cmsis_time_ms()` is `k_uptime_get_32()`, and
   `rtosal_cmsis_time_ms64()`, which exists only there, is `k_uptime_get()`: milliseconds
   since boot.
+  `time_ms()` there wraps cleanly modulo 2^32 at any tick rate: it never jumps.
 - `rtosal_cmsis_time_ms_from_isr()` is the same call: `osKernelGetTickCount()` and
   `k_uptime_get_32()` may run in an interrupt.
 - A generic layer needs a 32-bit tick count; a 16-bit `TickType_t` would wrap the time at
@@ -506,9 +526,13 @@ Shared rules: [TIME.md](../TIME.md).
 - **From an interrupt:** RTX and Zephyr's layer set the bits at once. CMSIS-FreeRTOS defers
   the set to its timer task (`xEventGroupSetBitsFromISR()`), and only with
   `configUSE_OS2_EVENTFLAGS_FROM_ISR 1` ([Setup](#setup)); `true` then means queued.
+  On CMSIS-FreeRTOS, `rtosal_cmsis_event_flags_set_from_isr` also returns `false` when the timer
+  task's queue is full.
 - **Several waiters on the same bits with `RTOSAL_FLAGS_CLEAR`:** which of them get through
   differs. RTX lets only the first through (it clears for each waiter); CMSIS-FreeRTOS
   releases every waiter whose condition holds, then clears. Don't rely on either.
+  Zephyr's layer does as CMSIS-FreeRTOS: it releases every waiter one set satisfies, then clears
+  the bits.
 - **Delete** can't tell whether a thread waits, so it doesn't refuse: delete only when none
   does.
 - Zephyr's layer selects `CONFIG_EVENTS`; its heap groups come from a slab
@@ -559,6 +583,10 @@ Shared rules: [EVENT_FLAGS.md](../EVENT_FLAGS.md).
   task, when late, runs every missed period of a periodic timer back to back before it
   reaches the stop; RTX queues one call per expiry, so several can run; on Zephyr's layer a
   handler already running finishes.
+- On Zephyr's layer, the layer refuses every timer call made from an interrupt or a timer
+  callback (`osErrorISR`).
+- **Missed periods:** when the timer thread or the timer task runs late, RTX and CMSIS-FreeRTOS
+  run every due call of a periodic timer, back to back, to catch up.
 - **Delete:** never from the timer's own callback. Once a delete has started, start, stop and
   set_period return false and `is_active` false: only delete may follow (again, after a
   failure). After a static timer's delete, a second delete returns false until the storage
@@ -582,6 +610,8 @@ Shared rules: [TIMERS.md](../TIMERS.md).
   on the calling thread and return false or 0 in any other thread (and before the kernel
   runs). Each wait, clear and get first finds the caller with `rtosal_cmsis_thread_self()`:
   one `osKernelLock()` and a walk of the live list.
+- `rtosal_cmsis_thread_flags_set` and `rtosal_cmsis_thread_flags_set_from_isr` are
+  `osThreadFlagsSet()`.
 - **The usable bits** are `RTOSAL_CMSIS_THREAD_FLAGS_BITS`: every layer refuses bit 31, and
   `RTOSAL_CMSIS_WAKE_FLAG` is the wake's. Set, clear and wait return false for bits 0 or
   outside the mask, the wake flag included (setting it would wake the thread's
@@ -613,6 +643,7 @@ Shared rules: [EVENT_FLAGS.md](../EVENT_FLAGS.md).
   rounded up to that alignment, and at least a pointer (CMSIS-FreeRTOS keeps its free list
   in the free blocks). CMSIS has no per-block overhead, so a static pool's buffer is
   `RTOSAL_CMSIS_POOL_WORDS(block_size, count)` words.
+  `RTOSAL_CMSIS_POOL_ALIGN` is a `uint32_t`.
 - **`rtosal_cmsis_pool_create_static`** gives NULL for a NULL storage or buffer, a buffer
   not aligned to `RTOSAL_CMSIS_POOL_ALIGN`, fewer words than `RTOSAL_CMSIS_POOL_WORDS()`,
   `block_size` or `count` 0, or blocks of more than `UINT32_MAX` bytes in all. RTX also
@@ -704,6 +735,65 @@ Shared rules: [POOLS.md](../POOLS.md).
 | Memory pool | the blocks at most `UINT32_MAX` bytes in all |
 | `rtosal_cmsis_calloc` | at most `0x7FFFFFF0` bytes (`count * size`); on Zephyr's layer `0xFFFFFFFF` (and `SIZE_MAX`) |
 | `rtosal_cmsis_time_ms()` | wraps every 2^32 ms (about 49.7 days); at a tick rate that doesn't divide 1000, it jumps when the tick count wraps |
+
+## Tests
+
+**On Zephyr's CMSIS layer** (`tests/zephyr_cmsis`, with `west` on `native_sim`): the build
+links every CMSIS adapter function against Zephyr's layer, with the full warning set as
+errors. The run first checks that a queue whose size a layer's 32-bit arithmetic would wrap
+gives NULL before any CMSIS call. Then it runs on the layer: time, event flags, timers, thread
+flags (in a thread OpenRTOSAL creates, set from the system workqueue and from a `k_timer`
+interrupt), static and heap memory pools, threads nobody joins, calloc and free (8-byte
+aligned), sleep and the kernel's state. It must print
+`OPENRTOSAL ZEPHYR CMSIS: <n> checks, 0 failures`. Without the Zephyr SDK, `native_sim` builds
+with the host's GCC: `export ZEPHYR_TOOLCHAIN_VARIANT=host` first.
+
+```sh
+west build -b native_sim/native/64 <OpenRTOSAL>/tests/zephyr_cmsis -d build/rtosal_cmsis
+./build/rtosal_cmsis/zephyr/zephyr.exe -stop_at=20
+```
+
+Three more builds, each in its own folder:
+
+- `-- -DRTOSAL_CMSIS_NO_THREADS=ON`: no thread functions but the detached create, for every
+  file.
+- `-- -DEXTRA_CONF_FILE=timeout32.conf`: 32-bit timeouts at 10 kHz, for the long-wait cap,
+  and `rtosal_cmsis_wait()` rounding up to whole milliseconds.
+- `-- -DCONFIG_HEAP_MEM_POOL_SIZE=0`: no system heap, so the pool functions and calloc aren't
+  declared.
+
+**Compiled seven ways** with the full warning set against `cmsis_os2.h`
+([ARM-software/CMSIS_6](https://github.com/ARM-software/CMSIS_6), `CMSIS/RTOS2/Include`):
+
+1. with the thread, timer and pool control-block sizes (any sizes do);
+2. without them: then `rtosal_cmsis_thread_create_static`, `rtosal_cmsis_timer_create_static`,
+   `rtosal_cmsis_pool_create_static` and their deletes aren't defined;
+3. with `RTOSAL_CMSIS_NO_THREADS`;
+4. with `RTOSAL_CMSIS_NO_TIMERS`;
+5. with `RTOSAL_CMSIS_NO_EVENT_FLAGS`;
+6. against CMSIS-RTX's own header
+   ([ARM-software/CMSIS-RTX](https://github.com/ARM-software/CMSIS-RTX), tested with 5.9.1),
+   with `RTOSAL_CMSIS_RTX`. RTX needs nothing more: its `RTE_Components.h` is only included
+   when `_RTE_` is defined;
+7. with both `RTOSAL_CMSIS_RTX` and `RTOSAL_CMSIS_NO_THREADS`.
+
+```sh
+F="-std=c99 -pedantic -Wall -Wextra -Wshadow -Wconversion -Wundef -Wstrict-prototypes -Wmissing-prototypes -Werror"
+OS2=<CMSIS_6>/CMSIS/RTOS2/Include
+RTX=<CMSIS-RTX>
+gcc $F -Isrc -I$OS2 -DRTOSAL_CMSIS_THREAD_CB_SIZE=92 -DRTOSAL_CMSIS_SEMAPHORE_CB_SIZE=80 -DRTOSAL_CMSIS_TIMER_CB_SIZE=52 -DRTOSAL_CMSIS_POOL_CB_SIZE=116 -c src/rtosal_cmsis.c
+gcc $F -Isrc -I$OS2 -c src/rtosal_cmsis.c
+gcc $F -Isrc -I$OS2 -DRTOSAL_CMSIS_NO_THREADS -c src/rtosal_cmsis.c
+gcc $F -Isrc -I$OS2 -DRTOSAL_CMSIS_NO_TIMERS -c src/rtosal_cmsis.c
+gcc $F -Isrc -I$OS2 -DRTOSAL_CMSIS_NO_EVENT_FLAGS -c src/rtosal_cmsis.c
+gcc $F -Isrc -I$OS2 -DRTOSAL_CMSIS_RTX -I$RTX/Include -I$RTX/Config -c src/rtosal_cmsis.c
+gcc $F -Isrc -I$OS2 -DRTOSAL_CMSIS_RTX -DRTOSAL_CMSIS_NO_THREADS -I$RTX/Include -I$RTX/Config -c src/rtosal_cmsis.c
+```
+
+After each `RTOSAL_CMSIS_NO_THREADS` build, `nm -u rtosal_cmsis.o` must list none of
+`osThreadTerminate`, `osThreadSuspend` and `osThreadResume` (it lists `osThreadNew`, for the
+detached create). After the `RTOSAL_CMSIS_NO_TIMERS` build it must list no `osTimer` function,
+and after the `RTOSAL_CMSIS_NO_EVENT_FLAGS` build no `osEventFlags` function.
 
 ## Not tested here
 

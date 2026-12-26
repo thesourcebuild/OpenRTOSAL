@@ -1,15 +1,20 @@
 # Memory pools
 
-A memory pool hands out blocks of one fixed size from a buffer made for them: `count` blocks of
-`block_size` bytes. An alloc takes a free block, waiting for one if you let it; a free gives it
-back. Both take a bounded time and the buffer never fragments, so a pool suits messages,
-buffers and other objects passed between tasks and interrupts. Back to the
-[README](README.md).
+A memory pool hands out blocks of one fixed size. It splits a buffer into `count` blocks of
+`block_size` bytes each.
+
+- Alloc takes a free block. If none is free, it can wait for one.
+- Free gives a block back.
+
+Both take a bounded time, and the buffer never fragments. So a pool suits messages, buffers and
+other objects that tasks and interrupts pass to each other.
+
+The [README](README.md) lists the other topics.
 
 ## The functions
 
-`<rtos>` is `freertos`, `cmsis`, `threadx`, `zephyr`, `pthread` or `win32`; `p` is the pool a
-create helper returned.
+`<rtos>` is `freertos`, `cmsis`, `threadx`, `zephyr`, `pthread` or `win32`. `p` is the pool you
+got from a create helper.
 
 | Function | What it does | Returns |
 |---|---|---|
@@ -23,109 +28,79 @@ create helper returned.
 | `rtosal_<rtos>_pool_free_from_isr(p, block)` | the same from an interrupt (not on the hosts) | as `pool_free` |
 | `rtosal_<rtos>_pool_available(p)` | counts the free blocks | the count now; 0 for NULL |
 
-`buffer` is an array of `rtosal_<rtos>_pool_word_t`, and `buffer_words` its length in those
-words; `buffer_words`, `block_size`, `count`, `ms` and the count are `uint32_t`. **ThreadX's
-`_create_heap` takes the byte pool first:** `rtosal_threadx_pool_create_heap(byte_pool,
-block_size, count)`.
+`buffer` is an array of `rtosal_<rtos>_pool_word_t`, and `buffer_words` is its length in those
+words. `buffer_words`, `block_size`, `count`, `ms` and the count are `uint32_t`.
+
+ThreadX's `_create_heap` takes the byte pool first:
+`rtosal_threadx_pool_create_heap(byte_pool, block_size, count)`.
+
+`pool_alloc_from_isr` and `pool_free_from_isr` exist only on FreeRTOS, CMSIS-RTOS2, ThreadX and
+Zephyr. POSIX threads and Win32 have no interrupts. On FreeRTOS, CMSIS-RTOS2 and Zephyr, which
+pool functions exist depends on your configuration. The macro `RTOSAL_<RTOS>_HAS_POOL` is 1
+when they do. Each `docs/<rtos>.md` page lists the other macros and what they need.
+
+## Handles and memory
 
 | RTOS | Handle (`p`) | `storage` for `_create_static` |
 |---|---|---|
 | FreeRTOS | `rtosal_freertos_pool_t *` | `rtosal_freertos_pool_t` |
-| CMSIS-RTOS2 | `rtosal_cmsis_pool_t *` | `rtosal_cmsis_pool_storage_t` (the record and the layer's control block: no `cb_mem` argument) |
+| CMSIS-RTOS2 | `rtosal_cmsis_pool_t *` | `rtosal_cmsis_pool_storage_t` (it holds the layer's control block, so there is no `cb_mem` argument) |
 | ThreadX | `rtosal_threadx_pool_t *` | `rtosal_threadx_pool_t` |
 | Zephyr | `rtosal_zephyr_pool_t *` | `rtosal_zephyr_pool_t` |
 | POSIX threads | `rtosal_pthread_pool_t *` | `rtosal_pthread_pool_t` |
 | Win32 | `rtosal_win32_pool_t *` | `rtosal_win32_pool_t` |
 
-Each record holds the bounds of the pool's blocks, which `pool_free` checks, so a pool must come
-from the helpers on every RTOS.
-
-Not every adapter has every function. The macros `RTOSAL_<RTOS>_HAS_POOL` (alloc, free,
-available), `..._POOL_STATIC`, `..._POOL_HEAP` and `..._POOL_FROM_ISR` are 1 where their
-functions exist ([Per RTOS](#per-rtos)); a function that doesn't exist isn't declared.
-
-## Alignment
-
-**Every block is aligned to `RTOSAL_<RTOS>_POOL_ALIGN`**, the alignment of
-`rtosal_<rtos>_pool_word_t`, a union of `uint64_t` and `void *`. It is 8 where the ABI aligns
-`uint64_t` to 8 (x86-64, arm64, 32-bit Arm such as Cortex-M, Xtensa, Windows) and 4 on ABIs such
-as i386 System V and 32-bit `native_sim`. C99 can't ask for more. (The macro is a `size_t` on
-FreeRTOS and ThreadX, a `uint32_t` elsewhere.)
-
-- `block_size` is rounded up to that alignment, and to at least `sizeof(void *)`, because a free
-  block holds the link to the next.
-- A static buffer declared as an array of `rtosal_<rtos>_pool_word_t` is always aligned. A
-  buffer that isn't (cast from something else) gives NULL.
-- The heap helpers align their blocks themselves, whatever the RTOS's allocator gives.
+A pool must come from a create helper, on every RTOS. Its record holds where its blocks are,
+and `pool_free` checks that.
 
 ## Sizing the buffer
 
-**`RTOSAL_<RTOS>_POOL_WORDS(block_size, count)`** is the length a static buffer needs, in
-`rtosal_<rtos>_pool_word_t`, with the RTOS's per-block overhead included. For constant arguments
-it is a constant expression, so it sizes an array:
+`RTOSAL_<RTOS>_POOL_WORDS(block_size, count)` is the length a static buffer needs, in
+`rtosal_<rtos>_pool_word_t`. It includes any space the RTOS needs for each block. With constant
+arguments it is a constant, so you can use it as an array size:
 
 ```c
 /* 8 blocks of 48 bytes: */
 static rtosal_zephyr_pool_word_t s_buf[RTOSAL_ZEPHYR_POOL_WORDS(48U, 8U)];
 ```
 
-Each adapter also has a macro for the stride, the bytes from one block to the next:
+Use the macro, not `block_size * count`. Each block is rounded up ([Alignment](#alignment)),
+and ThreadX also keeps a pointer before each block.
 
-| RTOS | Stride | Overhead per block | Implementation |
-|---|---|---|---|
-| FreeRTOS | `RTOSAL_FREERTOS_POOL_BLOCK(block_size)` | none | OpenRTOSAL's own: a free list, and a counting semaphore that counts the free blocks |
-| CMSIS-RTOS2 | `RTOSAL_CMSIS_POOL_BLOCK_SIZE(block_size)` | none | the layer's memory pool (`osMemoryPoolNew()`), on a buffer OpenRTOSAL gives it |
-| ThreadX | `RTOSAL_THREADX_POOL_STRIDE(block_size)`, after `RTOSAL_THREADX_POOL_PAD` bytes at the start | a pointer before each block, rounded up to the alignment (on x86-64 a 13-byte block takes 24 bytes) | ThreadX's block pool (`tx_block_pool_create()`) |
-| Zephyr | (`RTOSAL_ZEPHYR_POOL_WORDS` only) | none | a `k_mem_slab` |
-| POSIX threads, Win32 | `RTOSAL_PTHREAD_POOL_STRIDE(block_size)`, `RTOSAL_WIN32_POOL_STRIDE(block_size)` | none | OpenRTOSAL's own: a free list under a lock, with a condition variable |
+If the sizes are too big for the RTOS, the create returns NULL. It checks them before it
+creates anything, so a size that would overflow is refused, not wrapped. On every RTOS but
+Zephyr, all the blocks together must fit in `uint32_t` bytes. Each `docs/<rtos>.md` page has
+the other limits.
 
-The sizes must fit the RTOS's limits, checked in 64 bits before anything is created; otherwise
-NULL. Everywhere but on Zephyr, the blocks together must fit in `uint32_t` bytes, and:
+## Alignment
 
-- **FreeRTOS:** `count` must fit `UBaseType_t` (the semaphore's count), the sizes `size_t`.
-- **CMSIS-RTOS2:** RTX refuses some large combinations of `count` and `block_size` on its own.
-- **ThreadX:** `count` must fit `UINT`, the stride and the total `ULONG`.
-- **Zephyr:** one block, once rounded, must fit in `uint32_t` bytes, and the total in `size_t`
-  (for the heap pool, with its record).
+Every block is aligned to `RTOSAL_<RTOS>_POOL_ALIGN`. That is the alignment of
+`rtosal_<rtos>_pool_word_t`, a union of `uint64_t` and `void *`. It is 8 on most targets, such
+as x86-64, arm64, Cortex-M, Xtensa and Windows. It is 4 on a few, such as i386 and 32-bit
+`native_sim`. C99 has no way to ask for more.
+
+- `block_size` is rounded up to that alignment. It is also at least `sizeof(void *)`, because a
+  free block holds a link to the next one.
+- Declare a static buffer as an array of `rtosal_<rtos>_pool_word_t`, and it is aligned. A
+  buffer that isn't aligned (cast from some other type) makes the create return NULL.
+- The heap helpers align their blocks themselves.
 
 ## Allocating and freeing
 
-- **`pool_alloc` waits up to `ms`** by the rules of every call that waits
-  ([TIME.md](TIME.md#timeouts)). On CMSIS-RTOS2 a forever alloc is one call to the layer, which
-  reports no reason for a NULL, so it may end early (NULL), on a suspend or resume for one. On
-  ThreadX, in `tx_application_define()` and in a timer callback, alloc only with
-  `RTOSAL_NO_WAIT`.
-- **`pool_alloc_from_isr` never waits.**
-- **`pool_free` checks the pointer before the RTOS sees it:** `false` for NULL, a pointer outside
-  the pool's blocks, or one not at a block's start. Zephyr would panic on a foreign pointer, and
-  ThreadX would read a pool's address from the bytes before it.
-- **A double free is undefined.** The block passes those checks and is linked twice. (The hosts
-  and CMSIS-FreeRTOS refuse a free when every block is already free, which catches some.)
-- **A free while an alloc waits** hands the block to the waiting thread.
-- **`pool_available`** counts the free blocks at that moment; another thread may change it at
-  once.
+- `pool_alloc(p, ms)` waits up to `ms` for a free block. `RTOSAL_NO_WAIT` (0) doesn't wait, and
+  `RTOSAL_WAIT_FOREVER` waits until a block is free. [TIME.md](TIME.md#timeouts) has the rules
+  for every call that waits.
+- `pool_alloc_from_isr` never waits.
+- If a task is waiting in `pool_alloc`, a free hands the block straight to it.
+- `pool_free` checks the pointer first. It returns `false` for NULL, for a pointer outside the
+  pool's blocks, and for one that isn't at the start of a block.
+- Never free a block twice. That is undefined, and the checks don't always catch it.
+- `pool_available` counts the free blocks at that moment. Another thread may change the count
+  right after.
 
-Where they may run:
-
-- **In an interrupt:** `pool_alloc_from_isr` and `pool_free_from_isr` on FreeRTOS, CMSIS-RTOS2,
-  ThreadX and Zephyr. On ThreadX and Zephyr `pool_free` and `pool_available` may run there too
-  (and on ThreadX in a timer callback).
-- **Everything else is for tasks:** the creates (FreeRTOS, CMSIS-RTOS2 and ThreadX also allow
-  start-up code), the deletes, `pool_alloc`, and on FreeRTOS and CMSIS-RTOS2 `pool_free` and
-  `pool_available`. POSIX threads and Win32 allow any thread.
-
-## Ending a pool
-
-**A pool may be deleted while blocks are still allocated:** they become invalid, so don't use
-or free them afterwards. **End a pool only when no thread waits in `pool_alloc`**, with its own
-pair: `_delete_static` for `_create_static`, `_delete_heap` for `_create_heap`.
-
-- **ThreadX, POSIX threads and Win32** return `false` while a thread waits in `pool_alloc`, and
-  end nothing. ThreadX also refuses a delete in `tx_application_define()`, in an interrupt and in
-  a timer callback.
-- **FreeRTOS, CMSIS-RTOS2 and Zephyr** can't tell, and end the pool anyway: deleting a pool a
-  task waits on is your error there. Zephyr's `_delete_static` has nothing to end and returns
-  `true`.
+From an interrupt, use `pool_alloc_from_isr` and `pool_free_from_isr`. The other pool calls are
+for tasks. On ThreadX and Zephyr, plain `pool_free` and `pool_available` also work in an
+interrupt.
 
 ## Example
 
@@ -166,30 +141,26 @@ if (rtosal_zephyr_queue_receive(q, &rx, RTOSAL_WAIT_FOREVER))
 }
 ```
 
+## Ending a pool
+
+You may delete a pool while blocks are still allocated. Those blocks become invalid, so don't
+use them or free them afterwards.
+
+Delete a pool only when no task is waiting in `pool_alloc`. Use the delete that matches the
+create: `_delete_static` for `_create_static`, `_delete_heap` for `_create_heap`.
+
+ThreadX, POSIX threads and Win32 refuse to delete a pool while a thread waits in `pool_alloc`:
+the delete returns `false`. FreeRTOS, CMSIS-RTOS2 and Zephyr can't tell, and delete the pool
+anyway.
+
 ## Per RTOS
 
-- **FreeRTOS:** OpenRTOSAL's own pool (FreeRTOS has none). The pools need
-  `configUSE_COUNTING_SEMAPHORES 1` and aren't declared under the MPU wrappers (their critical
-  sections would fault in unprivileged tasks). The static helpers also need
-  `configSUPPORT_STATIC_ALLOCATION 1`; a heap pool is one `pvPortMalloc()` with a static
-  semaphore inside, so the heap helpers need both allocation switches.
-- **CMSIS-RTOS2:** the layer's memory pool, on a buffer the adapter gives it, so `pool_free` can
-  check the pointer first. Static pools need RTX (`RTOSAL_CMSIS_RTX`), Zephyr's layer or a
-  build-wide `RTOSAL_CMSIS_POOL_CB_SIZE`
-  ([CREATING_OBJECTS.md](CREATING_OBJECTS.md#settings-per-rtos)).
-  A heap pool takes its record and its blocks from `malloc()`, and the control block from the
-  layer. **On Zephyr's layer the pools need Zephyr's system heap** (`K_HEAP_MEM_POOL_SIZE` above
-  0), static ones too, because the layer's `osMemoryPoolNew()` calls `k_calloc()`: without it
-  no pool function is declared.
-- **ThreadX:** a `TX_BLOCK_POOL` in the record. A heap pool is one block from the byte pool you
-  pass, with room to align the blocks from the address it gets. After the create the adapter
-  checks that ThreadX made exactly `count` blocks. Always declared.
-- **Zephyr:** a `k_mem_slab` in the record. A heap pool is one `k_aligned_alloc()` for the
-  record and the blocks, and needs Zephyr's heap (`RTOSAL_ZEPHYR_HAS_HEAP`).
-- **POSIX threads and Win32:** OpenRTOSAL's own pool, from one `malloc()` for a heap pool.
-  `pool_alloc` hands out the most recently freed block first.
+How each RTOS does memory pools, with its settings and limits:
 
-More in [docs/freertos.md](docs/freertos.md#memory-pools),
-[docs/cmsis.md](docs/cmsis.md#memory-pools), [docs/threadx.md](docs/threadx.md#memory-pools),
-[docs/zephyr.md](docs/zephyr.md#memory-pools), [docs/posix.md](docs/posix.md#memory-pools) and
-[docs/win32.md](docs/win32.md#memory-pools).
+- FreeRTOS: [docs/freertos.md](docs/freertos.md#memory-pools)
+- CMSIS-RTOS2: [docs/cmsis.md](docs/cmsis.md#memory-pools). Here even a `pool_alloc` with
+  `RTOSAL_WAIT_FOREVER` can return NULL, so always check the result.
+- ThreadX: [docs/threadx.md](docs/threadx.md#memory-pools)
+- Zephyr: [docs/zephyr.md](docs/zephyr.md#memory-pools)
+- POSIX threads: [docs/posix.md](docs/posix.md#memory-pools)
+- Win32: [docs/win32.md](docs/win32.md#memory-pools)

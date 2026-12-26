@@ -177,9 +177,61 @@ static bool flags_take(PCONDITION_VARIABLE cond, PSRWLOCK lock, uint32_t *value,
 /*  Mutexes                                                                               */
 /* ------------------------------------------------------------------------------------- */
 
-static bool mutex_is_free(const void *object)
+/* The mutex is an SRW lock that its owner holds, so a lock nobody else holds is one
+ * interlocked operation, and a contended one waits in Windows' own queue. The owner writes its
+ * thread id beside it after taking the lock, and 0 before releasing it; aligned 32-bit reads
+ * and writes are atomic, and only a thread's own id can match it, so a thread reading it learns
+ * whether it holds the mutex. Only the owner uses the count of its locks (depth). An SRW lock
+ * has no timed acquire, so a timed lock sleeps on a condition variable between its tries,
+ * which an unlock wakes. (0.6.0 guarded an owner field with the SRW lock and woke a waiter on
+ * every unlock, which then had to take the SRW lock again: slower under contention.) */
+
+/* After an unlock that freed @p mutex: wake a timed waiter, if one sleeps. The interlocked
+ * read is a full barrier after the release; a timed waiter counts itself with another one
+ * before it tries the lock, so either it finds the mutex free or this read finds it. */
+static void mutex_wake_timed(rtosal_win32_mutex_t *mutex)
 {
-  return ((const rtosal_win32_mutex_t *)object)->depth == 0U;
+  if (InterlockedCompareExchange(&mutex->timed, 0, 0) > 0)
+  {
+    AcquireSRWLockExclusive(&mutex->gate); /* the waiter sleeps, or hasn't tried yet */
+    WakeConditionVariable(&mutex->freed);
+    ReleaseSRWLockExclusive(&mutex->gate);
+  }
+}
+
+/* Take @p mutex's SRW lock, waiting up to @p ms (neither RTOSAL_NO_WAIT nor
+ * RTOSAL_WAIT_FOREVER): the lock is tried after every wake-up, and once more after the
+ * deadline, on the performance counter in microseconds as wait_until()'s. */
+static bool mutex_lock_until(rtosal_win32_mutex_t *mutex, uint32_t ms)
+{
+  const uint64_t deadline = qpc_us() + ((uint64_t)ms * 1000U);
+  bool locked = false;
+  bool waiting = true;
+
+  AcquireSRWLockExclusive(&mutex->gate);
+  (void)InterlockedIncrement(&mutex->timed); /* before the first try: see mutex_wake_timed() */
+  while (!locked && waiting)
+  {
+    locked = (TryAcquireSRWLockExclusive(&mutex->lock) != FALSE);
+    if (!locked)
+    {
+      const uint64_t now = qpc_us();
+
+      /* The time left in whole milliseconds, rounded up: at most ms, so below INFINITE. */
+      DWORD wait_ms = (now < deadline) ? (DWORD)(((deadline - now) + 999U) / 1000U) : 0U;
+
+      if ((wait_ms == 0U) ||
+          ((SleepConditionVariableSRW(&mutex->freed, &mutex->gate, wait_ms, 0UL) == FALSE) &&
+           (GetLastError() != ERROR_TIMEOUT)))
+      {
+        waiting = false; /* past the deadline, after the last try; or an error */
+      }
+    }
+  }
+  (void)InterlockedDecrement(&mutex->timed);
+  ReleaseSRWLockExclusive(&mutex->gate);
+
+  return locked;
 }
 
 static bool mutex_take(rtosal_win32_mutex_t *mutex, uint32_t ms)
@@ -188,10 +240,15 @@ static bool mutex_take(rtosal_win32_mutex_t *mutex, uint32_t ms)
 
   if (has_magic(mutex, RTOSAL_WIN32_MAGIC_MUTEX))
   {
-    DWORD self = GetCurrentThreadId();
+    const LONG self = (LONG)GetCurrentThreadId();
 
-    AcquireSRWLockExclusive(&mutex->lock);
-    if ((mutex->depth > 0U) && (mutex->owner == self))
+    locked = (TryAcquireSRWLockExclusive(&mutex->lock) != FALSE);
+    if (locked)
+    {
+      mutex->owner = self; /* free before: the caller wasn't its owner */
+      mutex->depth = 1U;
+    }
+    else if (mutex->owner == self)
     {
       /* Its owner again: counted if recursive, else refused (no deadlock). */
       if (mutex->recursive && (mutex->depth < UINT32_MAX))
@@ -200,17 +257,29 @@ static bool mutex_take(rtosal_win32_mutex_t *mutex, uint32_t ms)
         locked = true;
       }
     }
-    else if (wait_until(&mutex->cond, &mutex->lock, &mutex->waiters, ms, mutex_is_free, mutex))
+    else if (ms != RTOSAL_NO_WAIT)
     {
-      mutex->owner = self;
-      mutex->depth = 1U;
-      locked = true;
+      (void)InterlockedIncrement(&mutex->waiters);
+      if (ms == RTOSAL_WAIT_FOREVER)
+      {
+        AcquireSRWLockExclusive(&mutex->lock);
+        locked = true;
+      }
+      else
+      {
+        locked = mutex_lock_until(mutex, ms);
+      }
+      (void)InterlockedDecrement(&mutex->waiters);
+      if (locked)
+      {
+        mutex->owner = self;
+        mutex->depth = 1U;
+      }
     }
     else
     {
-      /* Not in time, or an error. */
+      /* Held by another thread, and no wait. */
     }
-    ReleaseSRWLockExclusive(&mutex->lock);
   }
 
   return locked;
@@ -220,19 +289,17 @@ static bool mutex_give(rtosal_win32_mutex_t *mutex)
 {
   bool unlocked = false;
 
-  if (has_magic(mutex, RTOSAL_WIN32_MAGIC_MUTEX))
+  if (has_magic(mutex, RTOSAL_WIN32_MAGIC_MUTEX) &&
+      (mutex->owner == (LONG)GetCurrentThreadId()))
   {
-    AcquireSRWLockExclusive(&mutex->lock);
-    if ((mutex->depth > 0U) && (mutex->owner == GetCurrentThreadId()))
+    mutex->depth--;
+    if (mutex->depth == 0U)
     {
-      mutex->depth--;
-      if ((mutex->depth == 0U) && (mutex->waiters > 0U))
-      {
-        WakeConditionVariable(&mutex->cond); /* before the lock is released */
-      }
-      unlocked = true;
+      mutex->owner = 0;
+      ReleaseSRWLockExclusive(&mutex->lock);
+      mutex_wake_timed(mutex);
     }
-    ReleaseSRWLockExclusive(&mutex->lock);
+    unlocked = true;
   }
 
   return unlocked;
@@ -244,7 +311,8 @@ static rtosal_win32_mutex_t *mutex_init(rtosal_win32_mutex_t *storage, bool recu
   {
     (void)memset(storage, 0, sizeof(*storage));
     InitializeSRWLock(&storage->lock);
-    InitializeConditionVariable(&storage->cond);
+    InitializeSRWLock(&storage->gate);
+    InitializeConditionVariable(&storage->freed);
     storage->recursive = recursive;
     storage->magic = RTOSAL_WIN32_MAGIC_MUTEX;
   }
@@ -287,12 +355,13 @@ bool rtosal_win32_mutex_delete_static(rtosal_win32_mutex_t *mutex)
 {
   bool done = false;
 
-  if (has_magic(mutex, RTOSAL_WIN32_MAGIC_MUTEX))
+  /* The try fails while any thread holds the mutex, the caller included. */
+  if (has_magic(mutex, RTOSAL_WIN32_MAGIC_MUTEX) &&
+      (TryAcquireSRWLockExclusive(&mutex->lock) != FALSE))
   {
-    AcquireSRWLockExclusive(&mutex->lock);
-    if ((mutex->depth == 0U) && (mutex->waiters == 0U))
+    if (InterlockedCompareExchange(&mutex->waiters, 0, 0) == 0)
     {
-      mutex->magic = 0U; /* later calls fail the check; an SRW lock needs nothing to end */
+      mutex->magic = 0U; /* later calls fail the check; SRW locks need nothing to end */
       done = true;
     }
     ReleaseSRWLockExclusive(&mutex->lock);

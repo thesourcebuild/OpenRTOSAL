@@ -53,15 +53,18 @@
 extern "C" {
 #endif
 
-/** Storage for a mutex: OpenRTOSAL's own; only its helpers set it up. */
+/** Storage for a mutex: an SRW lock its owner holds, the owner and its count of locks; only
+ *  its helpers set it up. */
 typedef struct
 {
-  uint32_t magic;           /* first: the check that this is a live mutex */
-  SRWLOCK lock;             /* guards the fields below */
-  CONDITION_VARIABLE cond;  /* woken when the mutex becomes free */
-  DWORD owner;              /* thread id; meaningful only while depth > 0 */
-  uint32_t depth;           /* 0: free */
-  uint32_t waiters;         /* threads waiting on cond */
+  uint32_t magic;             /* first: the check that this is a live mutex */
+  SRWLOCK lock;               /* the mutex itself, held by its owner */
+  SRWLOCK gate;               /* held by a timed waiter between its tries */
+  CONDITION_VARIABLE freed;   /* wakes a timed waiter when the mutex becomes free */
+  volatile LONG owner;        /* the owner's thread id, 0 when free; set by the owner */
+  volatile LONG waiters;      /* threads waiting for the mutex (Interlocked) */
+  volatile LONG timed;        /* of them, those in a timed wait (Interlocked) */
+  uint32_t depth;             /* the owner's locks; only the owner uses it */
   bool recursive;
 } rtosal_win32_mutex_t;
 

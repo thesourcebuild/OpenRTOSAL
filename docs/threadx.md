@@ -254,6 +254,7 @@ Shared rules: [MUTEXES.md](../MUTEXES.md).
   NULL or on a ThreadX error).
 - **Delete** only while no thread waits on the semaphore: ThreadX would end that wait with
   `TX_DELETED` (the take returns `false`).
+- After `_delete_static`, a call on that semaphore returns `false` (count 0).
 
 Shared rules: [SEMAPHORES.md](../SEMAPHORES.md).
 
@@ -274,6 +275,7 @@ Shared rules: [SEMAPHORES.md](../SEMAPHORES.md).
   message; `item_size * length` (for `_heap`, plus the record) fits a `uint32_t`; the buffer's
   bytes, words times `length` times `sizeof(ULONG)` (for `_heap`, plus the record), fit a
   `ULONG`.
+- Create is `tx_queue_create()`, and delete is `tx_queue_delete()`.
 - **Send** is `tx_queue_send()` and **receive** `tx_queue_receive()`: `false` when still full
   or still empty after the timeout, for a NULL queue or item, or on a ThreadX error.
   `queue_send_from_isr` is send with `TX_NO_WAIT`.
@@ -285,8 +287,11 @@ Shared rules: [SEMAPHORES.md](../SEMAPHORES.md).
 - **The queue wake** sends its item with `TX_NO_WAIT` (dropped when the queue is full) and
   does nothing for a NULL argument, queue or item. It may run in a thread, an interrupt or a
   timer callback.
+  It takes an `rtosal_threadx_queue_wake_t`, whose `queue` is an `rtosal_threadx_queue_t *` and
+  whose `item` is a `const void *`.
 - **End a queue** only when no thread is blocked on it (ThreadX would end that call with
   `TX_DELETED`) and every library holding a queue wake on it has let go.
+  After `_delete_static`, a call on that queue returns `false` (`queue_count` 0).
 
 ```c
 typedef struct { uint8_t kind; uint16_t value; } msg_t;
@@ -327,6 +332,7 @@ Shared rules: [QUEUES.md](../QUEUES.md).
   ThreadX refuses the first delete, only the termination has happened, and a later delete can
   finish. Delete returns `false` for NULL, from the thread itself, in
   `tx_application_define()`, and on a ThreadX error.
+  The thread itself goes with `tx_thread_delete()`.
 - **`thread_self`** is NULL in a thread these helpers didn't create (one made with
   `tx_thread_create()`, say), in `tx_application_define()` and in a timer callback.
 - **Suspend and resume** are `tx_thread_suspend()` and `tx_thread_resume()`. A thread
@@ -474,6 +480,7 @@ ThreadX's block pools (`tx_block_pool_create()`), with fixed-size blocks.
 - **Alignment:** every block is aligned to `RTOSAL_THREADX_POOL_ALIGN`, the alignment of
   `rtosal_threadx_pool_word_t` (a union of `uint64_t` and `void *`): 8 where the ABI aligns
   `uint64_t` to 8, 4 on i386 SysV and the like.
+  `RTOSAL_THREADX_POOL_ALIGN` is a `size_t`. The pool's record holds a `TX_BLOCK_POOL`.
 - **Static buffer:** an array of `rtosal_threadx_pool_word_t` with at least
   `RTOSAL_THREADX_POOL_WORDS(block_size, count)` elements, a constant expression for an
   array's size. The pool starts `RTOSAL_THREADX_POOL_PAD` bytes into it, so that each block
@@ -526,6 +533,29 @@ Shared rules: [POOLS.md](../POOLS.md).
 | Thread priority | 0 to `TX_MAX_PRIORITIES - 1`. |
 | Block pool | `count` within `UINT`; the stride and `count` times the stride within `UINT`, `ULONG` and `uint32_t`. |
 | `time_ms` | Wraps modulo 2^32 ms (about 49.7 days). |
+
+## Tests
+
+`tests/threadx_linux` runs the adapter on ThreadX's Linux port (64-bit, Linux or WSL), with
+the sources from [eclipse-threadx/threadx](https://github.com/eclipse-threadx/threadx). Two
+programs:
+
+- `rtosal_threadx_linux`: X01-X07 and X09-X13. X09-X13 run time (across a real 32-bit clock
+  wrap through `tx_time_set()`), event flags, timers (whose callbacks find their records
+  through ThreadX's `_tx_timer_expired_timer_ptr`), thread flags and block pools, also in
+  `tx_application_define()`.
+- `rtosal_threadx_linux_nocheck`: X08, the adapter built with `TX_DISABLE_ERROR_CHECKING`,
+  where only its own checks refuse a thread join, delete or priority change in
+  `tx_application_define()`.
+
+Each program exits 0 only with no failure.
+
+```sh
+cmake -S tests/threadx_linux -B build/threadx_linux -DTHREADX_PATH=<threadx>
+cmake --build build/threadx_linux
+./build/threadx_linux/rtosal_threadx_linux
+./build/threadx_linux/rtosal_threadx_linux_nocheck
+```
 
 ## Not tested here
 

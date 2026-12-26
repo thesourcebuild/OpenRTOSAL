@@ -3,6 +3,74 @@
 OpenRTOSAL's versions, newest first. From 0.4.0 on, each version has an **Upgrading** list:
 what can break, and how to fix it.
 
+## 0.6.1
+
+The host mutexes, on POSIX threads and Win32, were slow when several threads wanted the same
+mutex. Both now use the system's own lock. The docs are shorter and plainer.
+
+### Fixed
+
+- **POSIX threads: a mutex that several threads wanted at once was very slow.** It was built
+  on a condition variable. Each unlock woke a waiting thread, which mostly found the mutex
+  taken again and went back to sleep. OpenFFTP_Lwip's transfers on Linux ran 7 to 15 times
+  slower because of it. The mutex now wraps a native recursive `pthread_mutex_t`, which does
+  the locking. On Linux, 8 threads each locking and unlocking one mutex 200,000 times took
+  41 s before and about 0.2 s now.
+- **Win32: the same design, with the same cost.** The mutex now holds an SRW lock that its
+  owner holds, with the owner's thread id beside it. The same 8 threads took 1.15 s before
+  and 0.15 s now, less than a native `CRITICAL_SECTION` takes (0.29 s).
+
+Both behave as before: the same results for a second lock by the owner, an unlock by another
+thread, a timed lock, and a delete while held or waited on.
+
+### Upgrading
+
+- **`rtosal_pthread_mutex_t` and `rtosal_win32_mutex_t` changed their fields.** Recompile
+  everything that includes `rtosal_pthread.h` or `rtosal_win32.h`. A static mutex still needs
+  only its storage.
+- **POSIX threads: the timed lock.** With glibc 2.30 or later it is `pthread_mutex_clocklock()`
+  on `CLOCK_MONOTONIC`, and `rtosal_pthread.c` defines `_GNU_SOURCE` on Linux for it.
+  Elsewhere (macOS has no timed mutex lock at all; older glibc; other C libraries) a timed
+  lock that has to wait sleeps on a condition variable in the mutex, and an unlock that frees
+  the mutex wakes it. The new `RTOSAL_PTHREAD_MUTEX_CLOCKLOCK` in `rtosal_pthread.h` says which
+  (1: `pthread_mutex_clocklock()`).
+- **POSIX threads: a recursive mutex's depth** is now `UINT32_MAX` or the C library's limit,
+  whichever is lower. glibc allows `UINT32_MAX`, macOS 65,535. One more lock returns `false`,
+  as before.
+- **Win32: a timed lock that has to wait** sleeps on a condition variable in the mutex, woken
+  by an unlock. A lock with `RTOSAL_WAIT_FOREVER` waits in `AcquireSRWLockExclusive()`. Its
+  deadline is still on the performance counter, and it never ends early.
+- **ThreadSanitizer from GCC 13** reports false data races after a timed lock on glibc that
+  had to wait: it has no interceptor for `pthread_mutex_clocklock()`
+  ([docs/posix.md](docs/posix.md#tests)).
+- **The version is 0.6.1** (`version`, `RTOSAL_VERSION` in `rtosal.h`).
+
+### Docs
+
+- The topic pages (MUTEXES.md, SEMAPHORES.md, QUEUES.md, THREADS.md, TIME.md, EVENT_FLAGS.md,
+  TIMERS.md, POOLS.md) and README.md are shorter and in plain words. What one RTOS does
+  differently moved to that RTOS's page, `docs/<rtos>.md`.
+- Each test's description and commands moved from README.md to a "Tests" section in
+  `docs/<rtos>.md`.
+
+### Tested
+
+- **Run:** the host test on Linux (the `desktop` and `sanitize` presets, and ThreadSanitizer),
+  with MinGW and with MSVC; its macOS code path on Linux (`tests/apple_on_linux`), also under
+  ASan, UBSan and ThreadSanitizer; and the cross build for arm64 Linux, run under QEMU's user
+  mode. Two new checks:
+  - R33: 8 threads share one recursive mutex 50,000 times each, in under 5 s. 0.6.0's POSIX
+    mutex took about 10 s; now 0.04 to 0.06 s on Linux and on Windows.
+  - R34: a 10 s timed lock returns about 100 ms after the holder unlocks, on every host; and
+    8 threads, half with timed locks and half waiting forever, share one mutex with no lock
+    failing.
+- **New test, Linux only:** `tests/test_rtosal_mutex_cap.c` wraps the pthread mutex calls to
+  give one mutex a limit of 16 recursive locks, and checks the lock and the unlock at that
+  limit, also on the macOS code path.
+- **Not changed:** the FreeRTOS, CMSIS-RTOS2, ThreadX and Zephyr adapters see only the version,
+  and weren't rerun.
+- **Not run:** macOS itself, C libraries other than glibc, and 32-bit Windows.
+
 ## 0.6.0
 
 What OpenFFTP_Lwip needs to run its FreeRTOS, CMSIS-RTOS2, POSIX and Win32 ports on
