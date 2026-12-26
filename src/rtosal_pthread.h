@@ -49,19 +49,32 @@
 /** The usable thread-flag bits: all 32. */
 #define RTOSAL_PTHREAD_THREAD_FLAGS_BITS 0xFFFFFFFFU
 
+/** 1 where the mutex's timed lock is pthread_mutex_clocklock() on CLOCK_MONOTONIC (glibc 2.30
+ *  and later); 0 elsewhere (macOS has no timed lock), where it waits on a condition variable. */
+#if defined(__GLIBC__) && !defined(__APPLE__) &&                                             \
+    ((__GLIBC__ > 2) || ((__GLIBC__ == 2) && (__GLIBC_MINOR__ >= 30)))
+#define RTOSAL_PTHREAD_MUTEX_CLOCKLOCK 1
+#else
+#define RTOSAL_PTHREAD_MUTEX_CLOCKLOCK 0
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-/** Storage for a mutex: OpenRTOSAL's own; only its helpers set it up. */
+/** Storage for a mutex: a native recursive pthread mutex and OpenRTOSAL's count of its
+ *  locks; only its helpers set it up. */
 typedef struct
 {
   uint32_t magic;        /* first: the check that this is a live mutex */
-  pthread_mutex_t lock;  /* guards the fields below */
-  pthread_cond_t cond;   /* signalled when the mutex becomes free */
-  pthread_t owner;       /* meaningful only while depth > 0 */
-  uint32_t depth;        /* 0: free */
-  uint32_t waiters;      /* threads waiting on cond */
+  pthread_mutex_t lock;  /* the mutex itself: native, recursive */
+  pthread_mutex_t gate;  /* guards the counts of waiters (held only briefly) */
+#if !RTOSAL_PTHREAD_MUTEX_CLOCKLOCK
+  pthread_cond_t freed;  /* wakes a timed waiter when the mutex becomes free */
+  uint32_t timed;        /* under gate: of the waiters, those in a timed wait */
+#endif
+  uint32_t depth;        /* under lock: the owner's locks, 0 when free */
+  uint32_t waiters;      /* under gate: threads waiting for lock */
   bool recursive;
 } rtosal_pthread_mutex_t;
 

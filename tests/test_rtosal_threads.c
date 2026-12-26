@@ -78,6 +78,12 @@
  *     early on the performance counter, in microseconds; a 64 MiB stack is reserved, not
  *     committed (detached and heap threads); a thread asked for a 16 KiB stack can still use
  *     512 KiB of it (the reserve is never below the program's default).
+ * R33 a contended mutex stays fast: 8 threads lock and unlock one recursive mutex 50000 times
+ *     each, with an exact total, in under 5 s (0.6.0's POSIX mutex needed about 10 s).
+ * R34 timed locks wake when the mutex is freed: a 10 s lock returns well before its time
+ *     once the holder unlocks after 100 ms; 8 threads, half locking with a 30 s timeout and
+ *     half forever, share one mutex 5000 times each, with an exact total, no failed lock, in
+ *     under 20 s.
  *
  * R01-R07 run on objects the helpers made; R01 runs a second time on a mutex from the heap.
  * Threads other than the main one never call CHECK: they record their checks under the
@@ -2776,6 +2782,175 @@ static void test_R32_win32(void)
 }
 #endif
 
+/* ------------------------------------------------------------------------------------- */
+/*  R33: a contended mutex stays fast                                                     */
+/* ------------------------------------------------------------------------------------- */
+
+#define CONTENDERS 8
+#define CONTENDED_LOCKS 50000L
+
+static HOST(recursive_mutex_t) *s_contended;
+static long s_contended_sum; /* under s_contended */
+
+static void contender(void)
+{
+  long i;
+
+  for (i = 0; i < CONTENDED_LOCKS; i++)
+  {
+    (void)HOST(recursive_lock)(s_contended, true);
+    s_contended_sum++;
+    (void)HOST(recursive_lock)(s_contended, false);
+  }
+}
+
+/* 0.6.0's POSIX mutex, built on a condition variable, took about 10 s here (each unlock woke a
+ * waiter that mostly found the mutex taken again); a native one takes tens of ms. */
+static void test_R33_contention(void)
+{
+  test_thread_t t[CONTENDERS];
+  int started = 0;
+  int i;
+  uint64_t t0;
+  uint64_t took;
+
+  printf("R33 a contended mutex stays fast\n");
+  s_contended = HOST(recursive_mutex_create_heap)();
+  CHECK(s_contended != NULL);
+  if (s_contended == NULL)
+  {
+    return;
+  }
+  s_contended_sum = 0;
+  t0 = host_us();
+  for (i = 0; i < CONTENDERS; i++)
+  {
+    t[i].fn = contender;
+    if (thread_start(&t[i]))
+    {
+      started++;
+    }
+  }
+  CHECK(started == CONTENDERS);
+  for (i = 0; i < started; i++)
+  {
+    thread_join(&t[i]);
+  }
+  took = host_us() - t0;
+  CHECK(s_contended_sum == (long)started * CONTENDED_LOCKS);
+  CHECK(took < 5000000U); /* a generous bound: the old mutex needed twice that */
+  printf("  %d threads x %ld locks and unlocks: %lu ms\n", started, CONTENDED_LOCKS,
+         (unsigned long)(took / 1000U));
+  CHECK(HOST(recursive_mutex_delete_heap)(s_contended));
+}
+
+/* ------------------------------------------------------------------------------------- */
+/*  R34: timed locks wake when the mutex is freed                                         */
+/* ------------------------------------------------------------------------------------- */
+
+#define MIXED_ROUNDS 5000L
+
+static HOST(mutex_t) *s_mixed;
+static long s_mixed_sum;      /* under s_mixed */
+static uint64_t s_timed_took; /* the waiter's time, read after the join */
+
+/* Waits up to 10 s for s_mixed, which the main thread frees after about 100 ms. */
+static void timed_waiter(void)
+{
+  uint64_t t0 = host_us();
+
+  TCHECK(HOST(mutex_lock)(s_mixed, 10000U));
+  s_timed_took = host_us() - t0;
+  TCHECK(HOST(mutex_unlock)(s_mixed));
+}
+
+/* Locks with a timeout far longer than the others hold the mutex: every lock must succeed. */
+static void timed_contender(void)
+{
+  long i;
+  long failed = 0;
+
+  for (i = 0; i < MIXED_ROUNDS; i++)
+  {
+    if (HOST(mutex_lock)(s_mixed, 30000U))
+    {
+      s_mixed_sum++;
+      (void)HOST(mutex_unlock)(s_mixed);
+    }
+    else
+    {
+      failed++;
+    }
+  }
+  TCHECK(failed == 0);
+}
+
+/* Locks through the lock hook, which waits forever. */
+static void forever_contender(void)
+{
+  long i;
+
+  for (i = 0; i < MIXED_ROUNDS; i++)
+  {
+    (void)HOST(lock)(s_mixed, true);
+    s_mixed_sum++;
+    (void)HOST(lock)(s_mixed, false);
+  }
+}
+
+/* Where the system has no timed lock (Win32, macOS), a timed waiter sleeps until an unlock
+ * wakes it: a missed wake-up would show as a lock that takes its whole timeout. */
+static void test_R34_timed_wake(void)
+{
+  test_thread_t waiter = {timed_waiter, 0};
+  test_thread_t t[CONTENDERS];
+  int started = 0;
+  int i;
+  uint64_t t0;
+  uint64_t took;
+
+  printf("R34 timed locks wake when the mutex is freed\n");
+  s_mixed = HOST(mutex_create_heap)();
+  CHECK(s_mixed != NULL);
+  if (s_mixed == NULL)
+  {
+    return;
+  }
+  CHECK(HOST(mutex_lock)(s_mixed, RTOSAL_NO_WAIT));
+  s_timed_took = 0U;
+  CHECK(thread_start(&waiter));
+  host_sleep_ms(100U); /* the waiter sleeps in its timed lock */
+  CHECK(HOST(mutex_unlock)(s_mixed));
+  thread_join(&waiter);
+  collect_thread_checks();
+  printf("  a 10 s timed lock, freed after about 100 ms: locked after %lu ms\n",
+         (unsigned long)(s_timed_took / 1000U));
+  CHECK(s_timed_took < 5000000U); /* woken by the unlock, not by its deadline */
+
+  s_mixed_sum = 0;
+  t0 = host_us();
+  for (i = 0; i < CONTENDERS; i++)
+  {
+    t[i].fn = ((i % 2) == 0) ? timed_contender : forever_contender;
+    if (thread_start(&t[i]))
+    {
+      started++;
+    }
+  }
+  CHECK(started == CONTENDERS);
+  for (i = 0; i < started; i++)
+  {
+    thread_join(&t[i]);
+  }
+  took = host_us() - t0;
+  collect_thread_checks();
+  CHECK(s_mixed_sum == (long)started * MIXED_ROUNDS);
+  CHECK(took < 20000000U); /* a missed wake-up would hold a timed lock for its 30 s */
+  printf("  %d threads, half with timed locks, x %ld locks: %lu ms\n", started, MIXED_ROUNDS,
+         (unsigned long)(took / 1000U));
+  CHECK(HOST(mutex_delete_heap)(s_mixed));
+}
+
 int main(void)
 {
   HOST(recursive_mutex_t) recursive_storage;
@@ -2826,6 +3001,8 @@ int main(void)
 #if defined(_WIN32)
   test_R32_win32();
 #endif
+  test_R33_contention();
+  test_R34_timed_wake();
   CHECK(test_wake_free(s_gate));
   collect_thread_checks();
   printf("%d checks, %d failures\n", s_checks, s_failures);

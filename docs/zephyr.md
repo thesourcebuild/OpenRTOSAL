@@ -164,6 +164,7 @@ Shared rules: [CREATING_OBJECTS.md](../CREATING_OBJECTS.md).
   (`-EINVAL`), returns `false`. Both are Zephyr's runtime checks (`CHECKIF`): with
   `CONFIG_ASSERT_ON_ERRORS` they assert instead, and with `CONFIG_NO_RUNTIME_CHECKS` they are
   skipped and the unlock goes ahead.
+- `rtosal_zephyr_mutex_delete_static` has nothing to end, and returns `true`.
 - Threads only; `rtosal_zephyr_mutex_create_static` also in start-up code.
 
 Shared rules: [MUTEXES.md](../MUTEXES.md).
@@ -186,7 +187,8 @@ Shared rules: [MUTEXES.md](../MUTEXES.md).
 - The give checks the context itself, so `rtosal_zephyr_semaphore_give` and
   `rtosal_zephyr_semaphore_give_from_isr` are the same code. With `CONFIG_USERSPACE` the give
   is for kernel-mode threads.
-- Take waits, in threads only; the count is `k_sem_count_get()`.
+- Take is `k_sem_take()`, and waits in threads only. The count is `k_sem_count_get()`.
+- `rtosal_zephyr_semaphore_delete_static` has nothing to end, and returns `true`.
 
 ```c
 static rtosal_zephyr_semaphore_t s_s;
@@ -206,6 +208,8 @@ Shared rules: [SEMAPHORES.md](../SEMAPHORES.md).
 - A `k_msgq`. The static buffer holds `item_size * length` bytes and needs no alignment.
   The heap queue is one `k_malloc()` for the `k_msgq` and its buffer, then `k_msgq_init()`
   (not `k_msgq_alloc_init()`, which takes from the calling thread's resource pool).
+- Send is `k_msgq_put()`, receive `k_msgq_get()`, peek `k_msgq_peek()`, and the count
+  `k_msgq_num_used_get()`. The functions work on any `k_msgq`, however it was made.
 - `item_size` and `length` must be 1 or more, and `item_size * length` (for the heap queue,
   plus `sizeof(struct k_msgq)`) must fit in `uint32_t`; otherwise NULL, with nothing
   allocated.
@@ -324,6 +328,8 @@ Shared rules: [TIME.md](../TIME.md).
 
 - `rtosal_zephyr_event_flags_t` is a `struct k_event`. The static create is `k_event_init()`
   (all bits clear); the heap create takes it from `k_aligned_alloc()`.
+- The functions need `CONFIG_EVENTS=y` and Zephyr 4.3 or later, for `k_event_wait_safe()`
+  ([Setup](#setup)). The heap helpers also need the heap (`RTOSAL_ZEPHYR_HAS_HEAP`).
 - `rtosal_zephyr_event_flags_set` is `k_event_post()`, which ORs the bits in;
   `rtosal_zephyr_event_flags_clear` is `k_event_clear()`; `rtosal_zephyr_event_flags_get` is
   `k_event_test()` on all bits. All three may run in an interrupt;
@@ -413,11 +419,13 @@ Shared rules: [EVENT_FLAGS.md](../EVENT_FLAGS.md).
 - **Alignment:** a static pool's buffer is an array of `rtosal_zephyr_pool_word_t` (a union of
   `uint64_t` and `void *`). `RTOSAL_ZEPHYR_POOL_ALIGN` is that union's alignment: 8, or 4 on
   ABIs such as i386 (32-bit `native_sim`). Every block is aligned to it.
+  `RTOSAL_ZEPHYR_POOL_ALIGN` is a `uint32_t`.
 - **Block size:** each block takes `block_size` raised to at least `sizeof(void *)` (the slab's
   free list lives in free blocks) and rounded up to `RTOSAL_ZEPHYR_POOL_ALIGN`, because
   `k_mem_slab_init()` refuses a block size or buffer that isn't a multiple of a pointer.
   Zephyr adds nothing per block. `RTOSAL_ZEPHYR_POOL_WORDS(block_size, count)` is the buffer's
   length in words, a `uint32_t` constant expression usable as an array length.
+  Zephyr has no stride macro: only `RTOSAL_ZEPHYR_POOL_WORDS()` sizes the buffer.
 - **Static create** gives NULL for NULL storage or buffer, `block_size` or `count` 0, a block
   above `UINT32_MAX` bytes once rounded, a total above `SIZE_MAX`, `buffer_words` short of
   `RTOSAL_ZEPHYR_POOL_WORDS()`, or a buffer not aligned to `RTOSAL_ZEPHYR_POOL_ALIGN`.
@@ -464,13 +472,45 @@ Shared rules: [POOLS.md](../POOLS.md).
 **32-bit timeouts.** With `CONFIG_TIMEOUT_64BIT` off, Zephyr's tick count `k_ticks_t` is a
 `uint32_t`. To queue a timeout Zephyr adds the ticks elapsed since the last tick it handled,
 plus one, and keeps the sum in a signed 32-bit delta, so a count near `INT32_MAX` wraps
-negative. On Zephyr 4.5.1 such a timeout sits at the head of the timeout list and never
-expires, and every timeout queued after it (other threads' waits and sleeps, timers) stalls
-with it. So the adapter caps each finite wait, `rtosal_zephyr_wait` included, at
-`INT32_MAX / 2` ticks, which leaves room for that sum. A capped wait is still long and finite:
-it ends after the cap, never at once, and never turns into `K_FOREVER`. At 10 kHz the cap is
-107374182 ms (about 29.8 hours); at 1 kHz about 12.4 days; at 100 Hz no `uint32_t` of
-milliseconds reaches it. With 64-bit timeouts (Zephyr's default) nothing is capped.
+negative. On Zephyr 4.5.1 such a timeout sits at the head of the timeout list and never expires,
+and every timeout queued after it (other threads' waits and sleeps, timers) stalls with it; on
+some other versions such a timeout ends at once instead. So the adapter caps each finite wait,
+`rtosal_zephyr_wait` included, at `INT32_MAX / 2` ticks, which leaves room for that sum. A
+capped wait is still long and finite: it ends after the cap, never at once, and never turns into
+`K_FOREVER`. At 10 kHz the cap is 107374182 ms (about 29.8 hours); at 1 kHz about 12.4 days; at
+100 Hz no `uint32_t` of milliseconds reaches it. With 64-bit timeouts (Zephyr's default) nothing
+is capped.
+
+## Tests
+
+`tests/zephyr` runs the adapter on `native_sim`, in a Zephyr workspace (`west`). Six builds:
+
+- `prj.conf` has a heap, heap threads, `rtosal_zephyr_thread_self` and `CONFIG_EVENTS`.
+- `heap_off.conf` and `no_mem_pool.conf` build without a heap: no `_create_heap` helper is
+  declared, the heap thread's included.
+- `no_custom_data.conf` builds without `CONFIG_THREAD_CUSTOM_DATA`:
+  `rtosal_zephyr_thread_self`, and the thread-flag calls on the calling thread, aren't
+  declared.
+- `no_events.conf` builds without `CONFIG_EVENTS`: the event-flag and thread-flag functions
+  aren't declared.
+- `timeout32.conf` builds with 32-bit timeouts (`CONFIG_TIMEOUT_64BIT=n`) at 10 kHz.
+
+R20-R26 run time, event flags, thread flags, timers, memory pools, the `_from_isr` functions
+in a `k_timer`'s expiry (an interrupt), and long waits: with `timeout32.conf`, a wait far above
+`INT32_MAX / 2` ticks still waits, and a timer period above it is refused. The run's `BUILD`
+line shows which functions the build has, and it ends with
+`OPENRTOSAL ZEPHYR: <n> checks, 0 failures`.
+
+```sh
+west build -b native_sim/native/64 <OpenRTOSAL>/tests/zephyr -d build/rtosal
+./build/rtosal/zephyr/zephyr.exe -stop_at=60
+west build -p always -b native_sim/native/64 <OpenRTOSAL>/tests/zephyr -d build/rtosal_heap_off -- -DEXTRA_CONF_FILE=heap_off.conf
+./build/rtosal_heap_off/zephyr/zephyr.exe -stop_at=60
+```
+
+`no_mem_pool.conf`, `no_custom_data.conf`, `no_events.conf` and `timeout32.conf` build and run
+the same way. Without the Zephyr SDK, `native_sim` builds with the host's GCC:
+`export ZEPHYR_TOOLCHAIN_VARIANT=host` first.
 
 ## Not tested here
 

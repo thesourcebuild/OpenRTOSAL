@@ -12,6 +12,9 @@
 #if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
 #define _DARWIN_C_SOURCE 1 /* pthread_cond_timedwait_relative_np(), which _POSIX_C_SOURCE hides */
 #endif
+#if defined(__linux__) && !defined(__APPLE__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE 1 /* glibc's pthread_mutex_clocklock(), which _POSIX_C_SOURCE hides */
+#endif
 
 #include <errno.h>
 #include <sched.h>
@@ -273,39 +276,154 @@ static bool flags_take(pthread_cond_t *cond, pthread_mutex_t *mutex, uint32_t *v
 /*  Mutexes                                                                               */
 /* ------------------------------------------------------------------------------------- */
 
-static bool mutex_is_free(const void *object)
+/* The mutex is a native recursive pthread mutex, so a lock nobody else holds is one atomic
+ * operation in user space, and a contended one is the system's own wait. Beside it, OpenRTOSAL
+ * keeps the owner's count of locks (depth), only touched while holding the mutex: a plain
+ * mutex locked again by its owner is refused there instead of counted. A second mutex (gate),
+ * held only briefly, guards the count of waiting threads, so that a delete can refuse while
+ * one waits. Without pthread_mutex_clocklock(), a timed lock sleeps on a condition variable
+ * under the gate between its tries, which an unlock that frees the mutex signals. (0.6.0 built
+ * the mutex from a condition variable: under contention every unlock woke a waiter that mostly
+ * found the mutex taken again, many times slower.) */
+
+/* Count a thread that starts (@p start) or stops waiting for @p mutex. */
+static void mutex_waiting(rtosal_pthread_mutex_t *mutex, bool start)
 {
-  return ((const rtosal_pthread_mutex_t *)object)->depth == 0U;
+  if (pthread_mutex_lock(&mutex->gate) == 0)
+  {
+    if (start)
+    {
+      mutex->waiters++;
+    }
+    else
+    {
+      mutex->waiters--;
+    }
+    (void)pthread_mutex_unlock(&mutex->gate);
+  }
 }
+
+/* How many threads wait for @p mutex now. */
+static uint32_t mutex_waiters(rtosal_pthread_mutex_t *mutex)
+{
+  uint32_t waiters = 0U;
+
+  if (pthread_mutex_lock(&mutex->gate) == 0)
+  {
+    waiters = mutex->waiters;
+    (void)pthread_mutex_unlock(&mutex->gate);
+  }
+
+  return waiters;
+}
+
+#if RTOSAL_PTHREAD_MUTEX_CLOCKLOCK
+
+/* Lock @p mutex, held by another thread, waiting until @p deadline_ns on CLOCK_MONOTONIC at
+ * the latest: 0 once locked, ETIMEDOUT if not in time, or another error. */
+static int mutex_lock_until(rtosal_pthread_mutex_t *mutex, uint64_t deadline_ns)
+{
+  struct timespec at;
+  int rc;
+
+  at.tv_sec = (time_t)(deadline_ns / 1000000000U);
+  at.tv_nsec = (long)(deadline_ns % 1000000000U);
+  mutex_waiting(mutex, true);
+  rc = pthread_mutex_clocklock(&mutex->lock, CLOCK_MONOTONIC, &at);
+  mutex_waiting(mutex, false);
+
+  return rc;
+}
+
+#else
+
+/* As above, with no timed lock: under the gate the lock is tried, and between tries the
+ * thread sleeps on freed (timed_wait(), so on macOS a relative wait), which mutex_freed()
+ * signals. The lock is tried after every wake-up, and once more after the deadline. */
+static int mutex_lock_until(rtosal_pthread_mutex_t *mutex, uint64_t deadline_ns)
+{
+  int wait_rc = 0;
+  int rc = pthread_mutex_lock(&mutex->gate);
+
+  if (rc == 0)
+  {
+    mutex->waiters++;
+    mutex->timed++;
+    rc = pthread_mutex_trylock(&mutex->lock);
+    while ((rc == EBUSY) && (wait_rc == 0))
+    {
+      wait_rc = timed_wait(&mutex->freed, &mutex->gate, deadline_ns);
+      rc = ((wait_rc == 0) || (wait_rc == ETIMEDOUT)) ? pthread_mutex_trylock(&mutex->lock)
+                                                       : wait_rc;
+    }
+    mutex->timed--;
+    mutex->waiters--;
+    (void)pthread_mutex_unlock(&mutex->gate);
+    if (rc == EBUSY)
+    {
+      rc = ETIMEDOUT; /* still held after the deadline */
+    }
+  }
+
+  return rc;
+}
+
+/* After an unlock that freed @p mutex: wake a timed waiter, if one sleeps. A waiter counts
+ * itself and tries the lock under the gate, so either its try finds the mutex free or this
+ * finds it counted. */
+static void mutex_freed(rtosal_pthread_mutex_t *mutex)
+{
+  if (pthread_mutex_lock(&mutex->gate) == 0)
+  {
+    if (mutex->timed > 0U)
+    {
+      (void)pthread_cond_signal(&mutex->freed);
+    }
+    (void)pthread_mutex_unlock(&mutex->gate);
+  }
+}
+
+#endif
 
 static bool mutex_take(rtosal_pthread_mutex_t *mutex, uint32_t ms)
 {
   bool locked = false;
+  uint64_t deadline = 0U;
+  int rc;
 
-  if (has_magic(mutex, RTOSAL_PTHREAD_MAGIC_MUTEX) && (pthread_mutex_lock(&mutex->lock) == 0))
+  if (has_magic(mutex, RTOSAL_PTHREAD_MAGIC_MUTEX))
   {
-    pthread_t self = pthread_self();
-
-    if ((mutex->depth > 0U) && (pthread_equal(mutex->owner, self) != 0))
+    /* 0: taken (it was free, or the caller holds it already); EBUSY: another thread holds it;
+     * EAGAIN: the caller holds it as often as the C library allows (macOS: 65535 times). */
+    rc = pthread_mutex_trylock(&mutex->lock);
+    if ((rc == EBUSY) && (ms == RTOSAL_WAIT_FOREVER))
     {
-      /* Its owner again: counted if recursive, else refused (no deadlock). */
-      if (mutex->recursive && (mutex->depth < UINT32_MAX))
+      mutex_waiting(mutex, true);
+      rc = pthread_mutex_lock(&mutex->lock);
+      mutex_waiting(mutex, false);
+    }
+    else if ((rc == EBUSY) && (ms != RTOSAL_NO_WAIT))
+    {
+      rc = deadline_after(ms, &deadline) ? mutex_lock_until(mutex, deadline) : EINVAL;
+    }
+    else
+    {
+      /* Taken, refused, or no wait. */
+    }
+    if (rc == 0)
+    {
+      /* Held now. depth above 0 means the caller held it already (the lock is recursive):
+       * counted for a recursive mutex, refused for a plain one (no deadlock). */
+      if ((mutex->depth == 0U) || (mutex->recursive && (mutex->depth < UINT32_MAX)))
       {
         mutex->depth++;
         locked = true;
       }
+      else
+      {
+        (void)pthread_mutex_unlock(&mutex->lock); /* the lock just taken */
+      }
     }
-    else if (wait_until(&mutex->cond, &mutex->lock, &mutex->waiters, ms, mutex_is_free, mutex))
-    {
-      mutex->owner = self;
-      mutex->depth = 1U;
-      locked = true;
-    }
-    else
-    {
-      /* Not in time, or an error. */
-    }
-    (void)pthread_mutex_unlock(&mutex->lock);
   }
 
   return locked;
@@ -314,19 +432,35 @@ static bool mutex_take(rtosal_pthread_mutex_t *mutex, uint32_t ms)
 static bool mutex_give(rtosal_pthread_mutex_t *mutex)
 {
   bool unlocked = false;
+  uint32_t held;
+  int rc;
 
-  if (has_magic(mutex, RTOSAL_PTHREAD_MAGIC_MUTEX) && (pthread_mutex_lock(&mutex->lock) == 0))
+  if (has_magic(mutex, RTOSAL_PTHREAD_MAGIC_MUTEX))
   {
-    if ((mutex->depth > 0U) && (pthread_equal(mutex->owner, pthread_self()) != 0))
+    /* The try succeeds only for the owner (one lock more) or while the mutex is free (depth
+     * 0). EAGAIN comes to the owner alone, when it holds the mutex as often as the C library
+     * allows. Another thread's mutex gives EBUSY, and is left alone. */
+    rc = pthread_mutex_trylock(&mutex->lock);
+    if ((rc == 0) || (rc == EAGAIN))
     {
-      mutex->depth--;
-      if ((mutex->depth == 0U) && (mutex->waiters > 0U))
+      held = mutex->depth;
+      if (held > 0U)
       {
-        (void)pthread_cond_signal(&mutex->cond); /* before the lock is released */
+        mutex->depth = held - 1U;
+        (void)pthread_mutex_unlock(&mutex->lock); /* the lock the take added */
+        unlocked = true;
       }
-      unlocked = true;
+      if (rc == 0)
+      {
+        (void)pthread_mutex_unlock(&mutex->lock); /* the try's */
+      }
+#if !RTOSAL_PTHREAD_MUTEX_CLOCKLOCK
+      if (held == 1U)
+      {
+        mutex_freed(mutex); /* that was its last lock */
+      }
+#endif
     }
-    (void)pthread_mutex_unlock(&mutex->lock);
   }
 
   return unlocked;
@@ -335,15 +469,34 @@ static bool mutex_give(rtosal_pthread_mutex_t *mutex)
 static rtosal_pthread_mutex_t *mutex_init(rtosal_pthread_mutex_t *storage, bool recursive)
 {
   rtosal_pthread_mutex_t *mutex = NULL;
+  pthread_mutexattr_t attr;
+  bool lock_made = false;
+  bool gate_made = false;
 
-  if (storage != NULL)
+  if ((storage != NULL) && (pthread_mutexattr_init(&attr) == 0))
   {
     (void)memset(storage, 0, sizeof(*storage));
-    if (pair_init(&storage->lock, &storage->cond))
+    lock_made = (pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE) == 0) &&
+                (pthread_mutex_init(&storage->lock, &attr) == 0);
+    (void)pthread_mutexattr_destroy(&attr);
+#if RTOSAL_PTHREAD_MUTEX_CLOCKLOCK
+    gate_made = lock_made && (pthread_mutex_init(&storage->gate, NULL) == 0);
+#else
+    gate_made = lock_made && pair_init(&storage->gate, &storage->freed);
+#endif
+    if (gate_made)
     {
       storage->recursive = recursive;
       storage->magic = RTOSAL_PTHREAD_MAGIC_MUTEX;
       mutex = storage;
+    }
+    else if (lock_made)
+    {
+      (void)pthread_mutex_destroy(&storage->lock); /* undo what was set up */
+    }
+    else
+    {
+      /* nothing was set up */
     }
   }
 
@@ -398,9 +551,12 @@ bool rtosal_pthread_mutex_delete_static(rtosal_pthread_mutex_t *mutex)
 {
   bool done = false;
 
-  if (has_magic(mutex, RTOSAL_PTHREAD_MAGIC_MUTEX) && (pthread_mutex_lock(&mutex->lock) == 0))
+  /* The try fails while another thread holds the mutex; the caller's own lock shows as a depth
+   * above 0, or as EAGAIN at the C library's limit. */
+  if (has_magic(mutex, RTOSAL_PTHREAD_MAGIC_MUTEX) &&
+      (pthread_mutex_trylock(&mutex->lock) == 0))
   {
-    bool idle = (mutex->depth == 0U) && (mutex->waiters == 0U);
+    bool idle = (mutex->depth == 0U) && (mutex_waiters(mutex) == 0U);
 
     if (idle)
     {
@@ -409,7 +565,14 @@ bool rtosal_pthread_mutex_delete_static(rtosal_pthread_mutex_t *mutex)
     (void)pthread_mutex_unlock(&mutex->lock);
     if (idle)
     {
-      done = pair_destroy(&mutex->lock, &mutex->cond);
+      bool lock_done = (pthread_mutex_destroy(&mutex->lock) == 0);
+#if RTOSAL_PTHREAD_MUTEX_CLOCKLOCK
+      bool gate_done = (pthread_mutex_destroy(&mutex->gate) == 0);
+#else
+      bool gate_done = pair_destroy(&mutex->gate, &mutex->freed);
+#endif
+
+      done = lock_done && gate_done;
     }
   }
 

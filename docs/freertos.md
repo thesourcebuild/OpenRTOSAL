@@ -378,7 +378,10 @@ Shared rules: [MUTEXES.md](../MUTEXES.md).
   give for an interrupt (`xSemaphoreGiveFromISR()`, then `portYIELD_FROM_ISR()`); the give,
   take, count, create and delete are for tasks. The count is `uxSemaphoreGetCount()`, 0 for
   NULL.
-- End a semaphore only when no task waits on it.
+- Give is `xSemaphoreGive()` and take is `xSemaphoreTake()`. The functions work on any
+  `SemaphoreHandle_t`, however it was made.
+- End a semaphore only when no task waits on it. Deleting one that a task waits on is
+  undefined.
 
 ```c
 static rtosal_freertos_semaphore_t s_sem;
@@ -399,6 +402,9 @@ Shared rules: [SEMAPHORES.md](../SEMAPHORES.md).
   first in first out: `xQueueSend()`, `xQueueReceive()`, `xQueuePeek()`.
 - **Static:** the control block in `rtosal_freertos_queue_t`, the items in a `uint8_t` buffer
   of `item_size * length` bytes. **Heap:** `xQueueCreate()`.
+- The static create is `xQueueCreateStatic()`, and delete is `vQueueDelete()`.
+  `rtosal_freertos_queue_send_from_isr` is `xQueueSendFromISR()`, then `portYIELD_FROM_ISR()`
+  (nothing on the Windows port). The functions work on any `QueueHandle_t`, however it was made.
 - **Limits, else NULL**, checked before anything is allocated: `item_size` and `length` are
   `uint32_t`, not 0, and each must fit `UBaseType_t` (8 or 16 bits on some ports);
   `item_size * length` must fit `uint32_t` and `size_t` (for the heap queue, with its control
@@ -418,6 +424,7 @@ Shared rules: [SEMAPHORES.md](../SEMAPHORES.md).
   hook.
 - **End a queue** only when no task is blocked on it and every library holding a queue wake on
   it has let go.
+  Deleting a queue that a task waits on is undefined.
 
 ```c
 typedef struct { uint8_t kind; uint32_t value; } msg_t;
@@ -464,6 +471,8 @@ Shared rules, and the queue wake's example: [QUEUES.md](../QUEUES.md).
 - **Names** may be NULL; FreeRTOS copies them, up to `configMAX_TASK_NAME_LEN`.
 - **When the entry returns**, the thread has ended: its joiners return, and it parks itself
   (suspended for good; a resume only parks it again).
+  The entry runs inside a start function of OpenRTOSAL's, which is why it may return: a FreeRTOS
+  task function that returns is a fault.
 - **Join** waits on the record's semaphore, peeked and never taken, so every joiner returns,
   now and later. `false` for NULL, the calling thread itself, and before the scheduler runs.
 - **Delete** is the owner's, with the pair that matches the create, after every join has
@@ -547,6 +556,8 @@ Shared rules: [THREADS.md](../THREADS.md).
   context. ESP-IDF's `taskENTER_CRITICAL_FROM_ISR()` only masks interrupts on one core and
   doesn't keep the other core's tick update away, so the upstream path isn't used there. On
   the `linux` target (where `esp_timer` is headers only) it is.
+  So on ESP-IDF the clock moves in steps of 1 ms, not one tick, and `time_ms()` wraps cleanly
+  modulo 2^32: it never jumps.
 
 Shared rules: [TIME.md](../TIME.md).
 
@@ -555,6 +566,9 @@ Shared rules: [TIME.md](../TIME.md).
 - **FreeRTOS event groups.** The handle is `EventGroupHandle_t`; the static storage is
   `rtosal_freertos_event_flags_t` (`StaticEventGroup_t`, `xEventGroupCreateStatic()`), the
   heap group `xEventGroupCreate()`.
+- The functions exist when `RTOSAL_FREERTOS_HAS_EVENT_FLAGS` is 1. It is 1 unless the build sets
+  `configUSE_EVENT_GROUPS 0`, which a build without FreeRTOS's `event_groups.c` must do ([What's
+  available](#whats-available)).
 - **Usable bits** (`RTOSAL_FREERTOS_EVENT_FLAGS_BITS`): FreeRTOS keeps the top 8 bits of an
   event group for itself and asserts on them, so the mask follows the tick width:
 
@@ -619,6 +633,7 @@ FreeRTOS's software timers, run by the timer task.
   combined tick count at the last start. Its fields are OpenRTOSAL's; the handle is its
   address. A heap timer is the same record from one `pvPortMalloc()`, so `_create_heap` also
   needs static allocation.
+  The timer is a FreeRTOS timer made with `xTimerCreateStatic()` inside that record.
 - **The callback runs in the timer task**, through the adapter's wrapper, which finds the
   record with `pvTimerGetTimerID()` and calls `fn(arg)`; the wrapper writes no state. What it
   may call: [The timer task](#the-timer-task).
@@ -907,6 +922,115 @@ Shared rules: [POOLS.md](../POOLS.md).
 | Memory pool | `count` fits `UBaseType_t`; the block and `count` blocks fit `uint32_t` and `size_t` (heap: with the record and the pad). |
 | `time_ms` | Wraps modulo 2^32 ms (about 49.7 days); may jump once every 2^W ticks ([Time](#time)). |
 | One-shot timer's `is_active` | Exact only within 2^W ticks of its start (W = 64 on common ports). |
+
+## Tests
+
+**On FreeRTOS's POSIX port** (`tests/freertos_posix`, on Linux or WSL), with the kernel from
+[FreeRTOS-Kernel](https://github.com/FreeRTOS/FreeRTOS-Kernel), V11 or later (F01-F16).
+Tested with V11.3.3 and Raspberry Pi's V11.1.0+.
+
+- F08-F12 run time (with the internal tick arithmetic on synthetic 16-, 32- and 64-bit
+  ticks), event flags (with the set from an interrupt, deferred to the timer task), timers
+  (with a delete from a task above the timer task: `false` until the timer task has run, also
+  with a full timer queue), thread flags and memory pools.
+- F13-F16 run threads nobody joins (which end with `vTaskDelete(NULL)`), calloc and free,
+  sleep (0 with the scheduler suspended, where a `vTaskDelay()` would assert) and the
+  scheduler's state, before and after `main()` starts it with
+  `rtosal_freertos_scheduler_start()`.
+- The test's `FreeRTOSConfig.h` turns on timers, `INCLUDE_xTimerPendFunctionCall` and a
+  notification array of 2.
+- A second build, in its own folder, adds `INCLUDE_xSemaphoreGetMutexHolder 1`: then an
+  unlock of a mutex another task holds returns `false`, and the test checks that too.
+- A third adds `configSTACK_DEPTH_TYPE uint16_t` (FreeRTOS's default before V11): then a
+  detached thread's stack of 65536 words is refused rather than cut short, and the test
+  checks that.
+- The test builds its own copy of the port's `wait_for_event.c`
+  (`tests/freertos_posix/wait_for_event.c`), fixed to unlock the event's mutex when a thread
+  is cancelled. With the port's own, a `vTaskDelete()` of another task could hang now and then
+  (a port bug; the kernel itself is untouched).
+
+```sh
+cmake -S tests/freertos_posix -B build/freertos_posix -DFREERTOS_KERNEL_PATH=<FreeRTOS-Kernel>
+cmake --build build/freertos_posix
+./build/freertos_posix/rtosal_freertos_posix
+cmake -S tests/freertos_posix -B build/freertos_posix_holder -DFREERTOS_KERNEL_PATH=<FreeRTOS-Kernel> -DCMAKE_C_FLAGS=-DINCLUDE_xSemaphoreGetMutexHolder=1
+cmake --build build/freertos_posix_holder
+./build/freertos_posix_holder/rtosal_freertos_posix
+cmake -S tests/freertos_posix -B build/freertos_posix_depth16 -DFREERTOS_KERNEL_PATH=<FreeRTOS-Kernel> -DCMAKE_C_FLAGS=-DconfigSTACK_DEPTH_TYPE=uint16_t
+cmake --build build/freertos_posix_depth16
+./build/freertos_posix_depth16/rtosal_freertos_posix
+```
+
+Each run ends with a line `... <n> checks, 0 failures` when it passes.
+
+**On FreeRTOS's Windows port** (`tests/freertos_win32`, compiled only, on Windows):
+`rtosal_freertos.c` against the `MSVC-MingW` port, with MSVC (`/W4 /WX`) and with MinGW (GCC's
+full warning set as errors). That port defines `portYIELD_FROM_ISR(x)` as `return x` (V11.3.3
+does), which the adapter must not expand. Tested with V11.3.3:
+
+```sh
+cmake -S tests/freertos_win32 -B build/freertos_win32 -DFREERTOS_KERNEL_PATH=<FreeRTOS-Kernel>
+cmake --build build/freertos_win32
+cmake -S tests/freertos_win32 -B build/freertos_win32_mingw -G Ninja -DCMAKE_C_COMPILER=gcc -DFREERTOS_KERNEL_PATH=<FreeRTOS-Kernel>
+cmake --build build/freertos_win32_mingw
+```
+
+**On two cores** (`tests/freertos_pico_smp`), on a Pico W (a Pico 2 W works too: add
+`-DPICO_BOARD=pico2_w`):
+
+- A thread delete never waits: while the other core still runs the thread, delete returns
+  `false`, and the test calls it again.
+- A real 32-bit tick wrap (the tick count starts 10 s before it): `time_ms` and `time_ms64`
+  against the hardware timer, `time_ms_from_isr` from a hardware alarm interrupt, and a
+  one-shot timer across the wrap.
+- Thread flags across both cores.
+
+Build it with the [Pico SDK](https://github.com/raspberrypi/pico-sdk) and Raspberry Pi's
+[FreeRTOS-Kernel](https://github.com/raspberrypi/FreeRTOS-Kernel), which has the RP2040 and
+RP2350 ports (the Raspberry Pi Pico VS Code extension opens the folder too):
+
+```sh
+cmake -S tests/freertos_pico_smp -B build/freertos_pico_smp -G Ninja -DPICO_SDK_PATH=<pico-sdk> -DPICO_TOOLCHAIN_PATH=<arm-none-eabi toolchain> -DFREERTOS_KERNEL_PATH=<FreeRTOS-Kernel>
+cmake --build build/freertos_pico_smp
+```
+
+Copy `build/freertos_pico_smp/rtosal_freertos_pico_smp.uf2` to the board (hold BOOTSEL while
+plugging it in) and open its USB serial port. Every 5 seconds it prints:
+
+```text
+S01 1000 threads: 1000 joined, 1000 deleted, <c> ran on core 1; delete returned false <f> time(s), at most <m> in a row
+S02 a thread spinning on core 1: delete returned false <f> time(s), then true; stopped
+S03 tick wrap: <d> ms across it (hardware <h> ms), time_ms64 <m>, one-shot ok
+S04 thread flags across cores: ok
+<n> checks, 0 failures
+PASS
+```
+
+It passes with `0 failures` and `PASS`. The `false` counts show the retry at work and depend
+on timing (S02's is normally at least 1). The test's `FreeRTOSConfig.h` sets
+`INCLUDE_xTimerPendFunctionCall 1`, which the Pico SDK's FreeRTOS port needs for its sync
+interop and OpenRTOSAL's timers need too, `configINITIAL_TICK_COUNT` 10 s before the wrap, and
+a notification array of 2.
+
+**With the MPU wrappers** (compiled only): `rtosal_freertos.c` with `arm-none-eabi-gcc`
+against the `ARM_CM4_MPU` port, once with MPU wrappers v1 and once with v2. With the wrappers,
+OpenRTOSAL's FreeRTOS threads (detached ones too), thread flags, timers, pools, calloc and
+free and the event-flag set from an interrupt aren't built. So it must compile, and `nm` must
+list no `rtosal_freertos_thread_*`, `rtosal_freertos_timer_*` or `rtosal_freertos_pool_*`
+function, no `rtosal_freertos_calloc` or `rtosal_freertos_free`, and no
+`rtosal_freertos_event_flags_set_from_isr`:
+
+```sh
+arm-none-eabi-gcc -mcpu=cortex-m4 -mthumb -std=c99 -Wall -Wextra -Wundef -Werror -Isrc -I<config> -isystem <FreeRTOS-Kernel>/include -isystem <FreeRTOS-Kernel>/portable/GCC/ARM_CM4_MPU -c src/rtosal_freertos.c -o rtosal_freertos.o
+arm-none-eabi-nm rtosal_freertos.o
+```
+
+`<config>` holds a `FreeRTOSConfig.h` that includes `tests/freertos_posix`'s and then sets a
+32-bit tick (`configTICK_TYPE_WIDTH_IN_BITS TICK_TYPE_WIDTH_32_BITS`),
+`configMAX_SYSCALL_INTERRUPT_PRIORITY`, `configENFORCE_SYSTEM_CALLS_FROM_KERNEL_ONLY 1`, and
+`configUSE_MPU_WRAPPERS_V1` 1 (v1) or 0 (v2, which also needs `configSYSTEM_CALL_STACK_SIZE`).
+The kernel's folders go in with `-isystem`: with `-I`, `task.h` trips `-Wundef` on every port
+but the ARMv8-M ones.
 
 ## Not tested here
 

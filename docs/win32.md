@@ -166,9 +166,12 @@ Shared rules: [CREATING_OBJECTS.md](../CREATING_OBJECTS.md).
 
 ## Mutexes
 
-- **OpenRTOSAL's own:** `rtosal_win32_mutex_t` is an SRW lock that guards an owner and a depth
-  (0: free), and a condition variable that is woken when the mutex becomes free.
-  `rtosal_win32_recursive_mutex_t` is the same type, made by the recursive helpers.
+- **An SRW lock inside:** `rtosal_win32_mutex_t` holds an SRW lock, which does the locking,
+  the owner's thread id and its count of locks. A lock nobody else holds is one interlocked
+  operation; a contended one waits in Windows' own queue. `rtosal_win32_recursive_mutex_t` is
+  the same type, made by the recursive helpers. (Up to 0.6.0 the SRW lock only guarded the
+  owner and the count, and every unlock woke a waiter through a condition variable: 8 threads
+  sharing one mutex took about 7 times as long.)
 - **Locked again by its owner:** a plain mutex returns `false` at once, with no deadlock. A
   recursive one counts the owner's locks, up to `UINT32_MAX` (one more returns `false`), and
   each lock needs its own unlock.
@@ -176,9 +179,13 @@ Shared rules: [CREATING_OBJECTS.md](../CREATING_OBJECTS.md).
 - **The owner is kept by thread id,** and Windows reuses the id of a thread that has exited.
   So a mutex left locked by a thread that exited may look owned by a newer thread with its id.
 - **No priority inheritance.**
-- A timed lock waits on the performance counter
-  ([Timeouts and the clocks](#timeouts-and-the-clocks)).
+- **The timed lock:** an SRW lock has no timed acquire, so a timed lock that has to wait
+  sleeps on a condition variable in the mutex, and an unlock that frees the mutex wakes one
+  such waiter, which tries again. Its deadline is on the performance counter
+  ([Timeouts and the clocks](#timeouts-and-the-clocks)). A lock with `RTOSAL_WAIT_FOREVER`
+  waits in `AcquireSRWLockExclusive()`.
 - Delete returns `false` while the mutex is held or a thread waits on it.
+  The mutex counts its waiting threads for that.
 
 ```c
 static rtosal_win32_mutex_t s_m;
@@ -200,6 +207,8 @@ Shared rules: [MUTEXES.md](../MUTEXES.md) ("The host mutex").
 - `max` may be 1 to `UINT32_MAX`. A NULL storage, `max` 0 or `initial` above `max` gives NULL.
 - A give at the maximum returns `false` and changes nothing.
 - Delete returns `false` while a thread waits on the semaphore.
+- Every call first checks a marker in the semaphore's first 4 bytes. So a semaphore ended with
+  `_delete_static` is refused (`false`, count 0). After `_delete_heap` the memory is gone.
 
 Shared rules: [SEMAPHORES.md](../SEMAPHORES.md).
 
@@ -207,6 +216,8 @@ Shared rules: [SEMAPHORES.md](../SEMAPHORES.md).
 
 - **OpenRTOSAL's own ring:** the control block (`rtosal_win32_queue_t`) and a buffer of
   `length` items of `item_size` bytes, copied in and out with `memcpy()`, first in first out.
+  An SRW lock guards the ring, with one condition variable for "not empty" and one for "not
+  full".
 - **Static:** the control block in `storage`, the items in `buffer` (`item_size * length`
   bytes, any alignment). NULL for a NULL storage or buffer, `item_size` or `length` 0, or
   `item_size * length` above `UINT32_MAX`.
@@ -215,7 +226,9 @@ Shared rules: [SEMAPHORES.md](../SEMAPHORES.md).
   then.
 - **Reset** only while no thread is blocked sending: it wakes the blocked senders, which then
   send into the emptied queue.
+  Their sends return `true`.
 - Delete returns `false` while a thread waits on the queue.
+  After `_delete_static` every call on the queue is refused (`false`, `queue_count` 0).
 
 **The queue wake**, `rtosal_win32_queue_wake(arg)`, sends `arg->item` to `arg->queue` with
 `RTOSAL_NO_WAIT`, and does nothing for a NULL `arg`, queue or item. It drops the item when the
@@ -413,6 +426,7 @@ Shared rules: [EVENT_FLAGS.md](../EVENT_FLAGS.md).
 - **Alignment:** a static pool's buffer is an array of `rtosal_win32_pool_word_t` (a union of
   `uint64_t` and `void *`). `RTOSAL_WIN32_POOL_ALIGN` is that union's alignment: 8 on Windows,
   x86 and x64. Every block is aligned to it.
+  `RTOSAL_WIN32_POOL_ALIGN` is a `uint32_t`.
 - **Sizes:** `RTOSAL_WIN32_POOL_STRIDE(block_size)` is a block's place in the pool:
   `block_size` raised to at least `sizeof(void *)` (a free block holds the next) and rounded
   up to `RTOSAL_WIN32_POOL_ALIGN`. `RTOSAL_WIN32_POOL_WORDS(block_size, count)` is the
@@ -466,7 +480,8 @@ Shared rules: [POOLS.md](../POOLS.md).
 ## Not tested here
 
 The adapter runs in `tests/test_rtosal_threads.c` on 64-bit Windows, built with MSVC (the
-`desktop` preset, `/W4 /WX`) and with MinGW-w64 GCC (x86_64). Not run:
+`desktop` preset, `/W4 /WX`) and with MinGW-w64 GCC (x86_64).
+[POSIX threads: Tests](posix.md#tests) lists what it checks; R32 is Win32's own. Not run:
 
 - **32-bit (x86) builds.**
 - **Older Windows:** the adapter needs Vista's API, but runs only on current Windows here.

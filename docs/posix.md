@@ -2,8 +2,9 @@
 
 The POSIX adapter (`rtosal_pthread.h`, `rtosal_pthread.c`) runs OpenRTOSAL on a host with
 POSIX threads: Linux, macOS and other POSIX systems. Every object is OpenRTOSAL's own, built
-on pthread mutexes and condition variables: the lock is OpenRTOSAL's mutex (with a timed lock,
-and a recursive variant), the wake is a condition variable with a flag, and the semaphores,
+on pthread mutexes and condition variables: the lock is OpenRTOSAL's mutex around a native
+recursive pthread mutex (with a timed lock, and a recursive variant), the wake is a condition
+variable with a flag, and the semaphores,
 queues, event flags, timers and memory pools are made the same way. Threads are pthreads with
 a record of OpenRTOSAL's, which also holds the thread's flags. Each object is created in
 memory you give (`_create_static`) or with `malloc()` (`_create_heap`). This page has what is
@@ -169,15 +170,29 @@ Shared rules: [CREATING_OBJECTS.md](../CREATING_OBJECTS.md).
 
 ## Mutexes
 
-- **OpenRTOSAL's own:** `rtosal_pthread_mutex_t` is a pthread mutex that guards an owner and
-  a depth (0: free), and a condition variable that is signalled when the mutex becomes free.
-  `rtosal_pthread_recursive_mutex_t` is the same type, made by the recursive helpers.
+- **A native mutex inside:** `rtosal_pthread_mutex_t` holds a recursive `pthread_mutex_t`,
+  which does the locking, and OpenRTOSAL's count of the owner's locks. A lock nobody else holds
+  is one atomic operation; a contended one waits in the system, as a plain pthread mutex does.
+  A second pthread mutex, held only for a moment, counts the threads waiting, for the delete
+  check. `rtosal_pthread_recursive_mutex_t` is the same type, made by the recursive helpers.
+  (Up to 0.6.0 the mutex was built on a condition variable. Under contention every unlock
+  woke a waiter that mostly found the mutex taken again, so it was many times slower: 8
+  threads sharing one mutex took about 200 times as long.)
 - **Locked again by its owner:** a plain mutex returns `false` at once, with no deadlock. A
-  recursive one counts the owner's locks, up to `UINT32_MAX` (one more returns `false`), and
-  each lock needs its own unlock.
+  recursive one counts the owner's locks, up to `UINT32_MAX`, or fewer where the C library's
+  recursive mutex allows fewer (macOS: 65,535). One more returns `false`, and each lock needs
+  its own unlock.
 - An unlock by a thread that doesn't hold the mutex returns `false`.
 - **No priority inheritance.**
-- A timed lock waits on the clock of [Timeouts and the clock](#timeouts-and-the-clock).
+- **The timed lock** (a timeout other than `RTOSAL_NO_WAIT` and `RTOSAL_WAIT_FOREVER`):
+  - With glibc 2.30 or later it is `pthread_mutex_clocklock()` on `CLOCK_MONOTONIC`.
+    `rtosal_pthread.c` defines `_GNU_SOURCE` on Linux for that call.
+  - Elsewhere (macOS, which has no timed mutex lock at all, older glibc, other C libraries) a
+    timed lock that has to wait sleeps on a condition variable in the mutex, on the clock of
+    [Timeouts and the clock](#timeouts-and-the-clock). An unlock that frees the mutex wakes
+    one such waiter, which tries again.
+  - `RTOSAL_PTHREAD_MUTEX_CLOCKLOCK` in `rtosal_pthread.h` is 1 for the first and 0 for the
+    second; the condition variable is part of the mutex's storage only when it is 0.
 - Delete returns `false` while the mutex is held or a thread waits on it.
 
 ```c
@@ -200,6 +215,8 @@ Shared rules: [MUTEXES.md](../MUTEXES.md) ("The host mutex").
 - `max` may be 1 to `UINT32_MAX`. A NULL storage, `max` 0 or `initial` above `max` gives NULL.
 - A give at the maximum returns `false` and changes nothing.
 - Delete returns `false` while a thread waits on the semaphore.
+- Every call first checks a marker in the semaphore's first 4 bytes. So a semaphore ended with
+  `_delete_static` is refused (`false`, count 0). After `_delete_heap` the memory is gone.
 
 Shared rules: [SEMAPHORES.md](../SEMAPHORES.md).
 
@@ -207,6 +224,8 @@ Shared rules: [SEMAPHORES.md](../SEMAPHORES.md).
 
 - **OpenRTOSAL's own ring:** the control block (`rtosal_pthread_queue_t`) and a buffer of
   `length` items of `item_size` bytes, copied in and out with `memcpy()`, first in first out.
+  A pthread mutex guards the ring, with one condition variable for "not empty" and one for "not
+  full".
 - **Static:** the control block in `storage`, the items in `buffer` (`item_size * length`
   bytes, any alignment). NULL for a NULL storage or buffer, `item_size` or `length` 0, or
   `item_size * length` above `UINT32_MAX`.
@@ -215,7 +234,9 @@ Shared rules: [SEMAPHORES.md](../SEMAPHORES.md).
   then.
 - **Reset** only while no thread is blocked sending: it wakes the blocked senders, which then
   send into the emptied queue.
+  Their sends return `true`.
 - Delete returns `false` while a thread waits on the queue.
+  After `_delete_static` every call on the queue is refused (`false`, `queue_count` 0).
 
 **The queue wake**, `rtosal_pthread_queue_wake(arg)`, sends `arg->item` to `arg->queue` with
 `RTOSAL_NO_WAIT`, and does nothing for a NULL `arg`, queue or item. It drops the item when the
@@ -264,6 +285,8 @@ Shared rules: [QUEUES.md](../QUEUES.md).
 - **`rtosal_pthread_thread_self()`** reads a thread-specific key that the thread's start sets.
   It is NULL in a thread OpenRTOSAL didn't create (`main()`'s, a timer's), and in the rare
   thread whose key couldn't be set (`pthread_setspecific()` failed).
+  If the key itself can't be created, `rtosal_pthread_thread_create_static` and
+  `rtosal_pthread_thread_create_heap` give NULL, and `rtosal_pthread_thread_self()` NULL.
 - **Join** waits on the record's condition variable until the entry has returned. Joining
   yourself returns `false`: the call compares the caller's id with the record's, so this
   holds even where `self()` is NULL.
@@ -408,6 +431,7 @@ Shared rules: [EVENT_FLAGS.md](../EVENT_FLAGS.md).
 - **Alignment:** a static pool's buffer is an array of `rtosal_pthread_pool_word_t` (a union
   of `uint64_t` and `void *`). `RTOSAL_PTHREAD_POOL_ALIGN` is that union's alignment: 8 on
   x86_64 and arm64, 4 on ABIs such as i386. Every block is aligned to it.
+  `RTOSAL_PTHREAD_POOL_ALIGN` is a `uint32_t`.
 - **Sizes:** `RTOSAL_PTHREAD_POOL_STRIDE(block_size)` is a block's place in the pool:
   `block_size` raised to at least `sizeof(void *)` (a free block holds the next) and rounded
   up to `RTOSAL_PTHREAD_POOL_ALIGN`. `RTOSAL_PTHREAD_POOL_WORDS(block_size, count)` is the
@@ -447,7 +471,7 @@ Shared rules: [POOLS.md](../POOLS.md).
 | `rtosal_pthread_wait` | at least 1 ms, at most `0xFFFFFFFF` ms (about 49.7 days); never forever |
 | Time | 1 ms resolution; `time_ms` wraps every 2^32 ms |
 | Event-flag and thread-flag bits | all 32 |
-| Recursive mutex depth | `UINT32_MAX` |
+| Recursive mutex depth | `UINT32_MAX`, or the C library's limit when lower (macOS: 65,535) |
 | Semaphore `max` | `UINT32_MAX` |
 | Queue | `item_size * length` within `UINT32_MAX` (heap: plus the control block) |
 | Pool | stride times `count` within `UINT32_MAX` bytes (heap: plus the control block) |
@@ -456,15 +480,110 @@ Shared rules: [POOLS.md](../POOLS.md).
 | `calloc` | `count * size` up to `0xFFFFFFFF` (and `SIZE_MAX`) |
 | `sleep_ms` | `0xFFFFFFFF` ms at most (about 49.7 days); never forever |
 
+## Tests
+
+`tests/test_rtosal_threads.c` runs the host's adapter under real threads: this one on Linux and
+macOS, the Win32 one on Windows. It uses objects the helpers made, and ends with
+`<n> checks, 0 failures` when it passes. What it checks:
+
+- **R01-R07, the lock, the wake and the wait:** the lock excludes (four threads, an exact
+  total, on a mutex in static memory and on one from the heap), a wake before the wait, no
+  wake (false after its time), a wait of 0 blocks for a moment, wakes don't pile up, a wake
+  from another thread, NULL handles.
+- **R08:** every creation helper of the lock and the wake.
+- **R09-R12, queues:** first in first out, peek, count, reset, the size limits, each kind
+  of timeout, four producers and one consumer with an exact sum, the queue wake.
+- **R13-R16, threads:** the entry and its argument, join (twice, and two joiners at once),
+  `self()`, priorities, delete of a running thread (`false`, then `true` after join), delete
+  and join from inside the thread, NULL handles; suspend and resume on Win32.
+- **R17-R20:** the timed lock (a raw `pthread_mutex_t` or `SRWLOCK` is refused), the
+  recursive mutex, semaphores, and R01 again on a recursive mutex.
+- **R21, time:** `time_ms` and `time_ms64` agree, never go back and follow a 200 ms sleep;
+  the wrap rule across 2^32; OpenRTOSAL's internal tick arithmetic on synthetic inputs
+  (`tests/time_math_cases.h`).
+- **R22-R23, event flags:** set, get, clear; any, all and clear waits and what they report; a
+  failed all-and-clear poll clears nothing; timeouts; waiters woken by other threads; delete
+  `false` while they wait.
+- **R24-R25, timers:** a one-shot runs once (and stays stopped after a longer `set_period`), a
+  periodic one repeats and is never early, no call after `stop` (which waits for a call in
+  flight), `set_period` on running and stopped timers, delete `false` from the callback, no
+  call after delete.
+- **R26, thread flags:** waits woken by the main thread, a second wait for bits already set,
+  an all-and-clear poll with half the bits that leaves them set, a timeout, `false` and 0 in a
+  thread OpenRTOSAL didn't create.
+- **R27, memory pools:** every block handed out once, aligned and apart, then NULL; foreign
+  and misaligned pointers refused; an alloc woken by a free; delete `false` while it waits.
+- **R28:** a wake adapter as a timer callback, and the gate macros (checked when compiled).
+- **R29, threads nobody joins:** 100 run with their argument, see `self()` NULL and no
+  thread flags, and end leaving nothing behind (the `sanitize` preset's leak check); a set
+  stack size; a NULL entry and a bad priority refused; on Linux, with the main thread under
+  `SCHED_BATCH`, a detached and a heap thread at its own priority start (inherited).
+- **R30, calloc and free:** zeroed, also memory used before; counts and sizes of 0 and
+  products above 32 bits give NULL; `free(NULL)`.
+- **R31, sleep:** 0 returns at once; 50 ms is never under 50 ms on `time_ms64`.
+- **R32, Win32:** the semaphore's, queue's and event flags' timeouts and the sleep are never
+  early on the performance counter, in microseconds; a 64 MiB stack (detached and heap
+  threads) is reserved, not committed; a thread asked for 16 KiB of stack can still use
+  512 KiB.
+- **R33, a contended mutex:** 8 threads lock and unlock one recursive mutex 50,000 times
+  each. The total must be exact, and it must take under 5 s (0.6.0's POSIX mutex took about
+  10 s).
+- **R34, timed locks wake:** a 10 s timed lock must return soon after the holder unlocks at
+  100 ms, not at its deadline. Then 8 threads share one mutex 5,000 times each, half with
+  30 s timed locks and half waiting forever: an exact total, no failed lock, under 20 s.
+
+A C++ file compiles the host header's helpers, hooks, queue wake and thread entry with no
+casts, a wake as a timer callback, the event-flag, timer and pool handles, a detached thread
+with a C++ entry, calloc, free and sleep.
+
+```sh
+cmake --preset desktop
+cmake --build --preset desktop
+ctest --preset desktop
+```
+
+On Linux, ctest also runs `tests/test_rtosal_mutex_cap.c`. It wraps the pthread mutex calls
+(GNU ld's `--wrap`) to give one mutex a limit of 16 recursive locks, as macOS has one of
+65,535, and checks the lock and the unlock at that limit.
+
+On Linux, macOS or WSL the `sanitize` preset runs the host test under AddressSanitizer and
+UndefinedBehaviorSanitizer. ThreadSanitizer (on a WSL kernel with high ASLR entropy, run it
+under `setarch $(uname -m) -R` as here):
+
+```sh
+gcc -std=c99 -g -O1 -fsanitize=thread -Isrc tests/test_rtosal_threads.c src/rtosal_pthread.c -lpthread -o tsan
+setarch $(uname -m) -R ./tsan
+```
+
+GCC 13's ThreadSanitizer has no interceptor for `pthread_mutex_clocklock()`. So it doesn't see
+a timed lock that waited take the mutex, and reports data races after it, in R34. They are
+false: with that call sent through `pthread_mutex_timedlock()`, which it does intercept, it
+reports none. The macOS code path doesn't use the call, and runs clean under it.
+
+The macOS code path (relative waits) runs on Linux too, built with `-D__APPLE__` and
+`tests/apple_on_linux`, a stand-in for macOS's `pthread_cond_timedwait_relative_np()`
+([Not tested here](#not-tested-here) has the command).
+
+A cross build for Linux (on Linux or WSL), configured and built with the host's CMake and
+`aarch64-linux-gnu-gcc`, must make the `pthread` target and build the host test. QEMU's user
+mode runs the ARM binaries on an x86 host:
+
+```sh
+cmake -S . -B build/aarch64 -G Ninja -DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=aarch64 -DCMAKE_C_COMPILER=aarch64-linux-gnu-gcc -DCMAKE_CXX_COMPILER=aarch64-linux-gnu-g++
+cmake --build build/aarch64
+qemu-aarch64-static -L /usr/aarch64-linux-gnu build/aarch64/test_rtosal_threads
+qemu-aarch64-static -L /usr/aarch64-linux-gnu build/aarch64/test_rtosal_mutex_cap
+```
+
 ## Not tested here
 
-The adapter runs in `tests/test_rtosal_threads.c` on Linux: the `desktop` and `sanitize`
-presets (AddressSanitizer and UndefinedBehaviorSanitizer), and ThreadSanitizer; and a cross
-build for arm64 Linux is built (not run). Not run:
+The adapter runs on Linux ([Tests](#tests)): the `desktop` and `sanitize` presets, and
+ThreadSanitizer; and a cross build for arm64 Linux, run under QEMU. Not run:
 
 - **macOS itself:** its code path (relative waits on condition variables without a clock
-  attribute, for the timers too) runs on Linux, built with `-D__APPLE__` and a stand-in for
-  macOS's `pthread_cond_timedwait_relative_np()`; no real macOS:
+  attribute, for the timers and the mutex's timed lock too) runs on Linux, built
+  with `-D__APPLE__` and a stand-in for macOS's `pthread_cond_timedwait_relative_np()`; no
+  real macOS:
 
   ```sh
   gcc -std=c99 -D__APPLE__ -include tests/apple_on_linux/relative_wait.h -Isrc -Itests tests/test_rtosal_threads.c src/rtosal_pthread.c tests/apple_on_linux/relative_wait.c -pthread -o apple
