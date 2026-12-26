@@ -50,12 +50,14 @@
 #define RTOSAL_PTHREAD_THREAD_FLAGS_BITS 0xFFFFFFFFU
 
 /** 1 where the mutex's timed lock is pthread_mutex_clocklock() on CLOCK_MONOTONIC (glibc 2.30
- *  and later); 0 elsewhere (macOS has no timed lock), where it waits on a condition variable. */
+ *  and later), else 0: a condition variable. Define it 0 for the whole build to force that. */
+#if !defined(RTOSAL_PTHREAD_MUTEX_CLOCKLOCK)
 #if defined(__GLIBC__) && !defined(__APPLE__) &&                                             \
     ((__GLIBC__ > 2) || ((__GLIBC__ == 2) && (__GLIBC_MINOR__ >= 30)))
 #define RTOSAL_PTHREAD_MUTEX_CLOCKLOCK 1
 #else
 #define RTOSAL_PTHREAD_MUTEX_CLOCKLOCK 0
+#endif
 #endif
 
 #ifdef __cplusplus

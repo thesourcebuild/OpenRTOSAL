@@ -3,6 +3,41 @@
 OpenRTOSAL's versions, newest first. From 0.4.0 on, each version has an **Upgrading** list:
 what can break, and how to fix it.
 
+## 0.6.2
+
+One fix to 0.6.1's host mutexes, found in review: a timed lock could miss its wake-up.
+
+### Fixed
+
+- **A timed lock could wait its whole timeout with the mutex free.** Where a timed lock
+  sleeps on a condition variable (Win32; POSIX threads on macOS, older glibc and other C
+  libraries), two calls hold the system's lock for a moment without taking the mutex: a
+  delete that is refused, and on POSIX threads an unlock by a thread that doesn't hold the
+  mutex. When that moment came just as a woken timed waiter tried the lock, the waiter slept
+  again, and nothing woke it before its timeout. Both calls now wake a sleeping timed waiter
+  after that moment. POSIX threads with glibc 2.30 or later (`pthread_mutex_clocklock()`)
+  wasn't affected.
+
+### Upgrading
+
+- **POSIX threads: `RTOSAL_PTHREAD_MUTEX_CLOCKLOCK` may be defined 0 for the whole build,**
+  to use the condition variable with glibc too. That is how to run ThreadSanitizer from GCC
+  13 without false reports. Nothing changes without it.
+- **The version is 0.6.2** (`version`, `RTOSAL_VERSION` in `rtosal.h`).
+
+### Tested
+
+- **New check, R35:** in 30 rounds a thread keeps calling unlock (not the owner) and delete
+  (refused) while a 2 s timed lock waits. With 0.6.1 it failed on Win32 and on the
+  condition-variable build (a lock took its whole 2 s); now the slowest takes 20 to 34 ms.
+- **New ctest build on Linux:** `test_rtosal_threads_condvar`, the host test with
+  `RTOSAL_PTHREAD_MUTEX_CLOCKLOCK=0`, so the condition-variable timed lock runs in every
+  Linux test run.
+- **Run:** the host tests on Linux (the `desktop` and `sanitize` presets; ThreadSanitizer on
+  the condition-variable build, with no reports), MinGW and MSVC; the macOS code path on
+  Linux; arm64 Linux under QEMU.
+- **Not run:** macOS itself, C libraries other than glibc, and 32-bit Windows.
+
 ## 0.6.1
 
 The host mutexes, on POSIX threads and Win32, were slow when several threads wanted the same

@@ -84,6 +84,9 @@
  *     once the holder unlocks after 100 ms; 8 threads, half locking with a 30 s timeout and
  *     half forever, share one mutex 5000 times each, with an exact total, no failed lock, in
  *     under 20 s.
+ * R35 a short hold doesn't swallow a timed waiter's wake-up: in 30 rounds, while one thread
+ *     keeps calling unlock (not the owner) and delete (refused), a 2 s timed lock still gets
+ *     the mutex soon after the holder frees it; no delete goes through.
  *
  * R01-R07 run on objects the helpers made; R01 runs a second time on a mutex from the heap.
  * Threads other than the main one never call CHECK: they record their checks under the
@@ -2951,6 +2954,96 @@ static void test_R34_timed_wake(void)
   CHECK(HOST(mutex_delete_heap)(s_mixed));
 }
 
+/* ------------------------------------------------------------------------------------- */
+/*  R35: a short hold doesn't swallow a timed waiter's wake-up                            */
+/* ------------------------------------------------------------------------------------- */
+
+#define POKE_ROUNDS 30
+
+static HOST(mutex_t) *s_poked;
+static uint64_t s_poke_until; /* set before the round's threads start */
+static uint64_t s_hold_until;
+static uint64_t s_poked_took; /* the waiter's time, read after the join */
+static int s_poke_deleted;    /* deletes that went through, read after the join */
+
+/* Waits up to 2 s for s_poked, then holds it until the poker has stopped. */
+static void poked_waiter(void)
+{
+  uint64_t t0;
+
+  adapter_wake(); /* tell the main thread it is about to wait */
+  t0 = host_us();
+  TCHECK(HOST(mutex_lock)(s_poked, 2000U));
+  s_poked_took = host_us() - t0;
+  while (host_us() < s_hold_until)
+  {
+    host_sleep_ms(1U);
+  }
+  TCHECK(HOST(mutex_unlock)(s_poked));
+}
+
+/* Calls that must fail and change nothing, while the mutex is held or waited on. */
+static void poker(void)
+{
+  int deleted = 0;
+
+  while (host_us() < s_poke_until)
+  {
+    (void)HOST(mutex_unlock)(s_poked); /* not the owner */
+    if (HOST(mutex_delete_static)(s_poked))
+    {
+      deleted++;
+    }
+  }
+  s_poke_deleted = deleted;
+}
+
+/* An unlock by a thread that doesn't hold the mutex (on POSIX threads) and a delete that is
+ * refused take the system's lock for a moment. Where a timed waiter sleeps on a condition
+ * variable, such a moment may come just as the waiter tries the lock after its wake-up: the
+ * call must then wake it again, or it sleeps to its timeout with the mutex free. */
+static void test_R35_short_holds(void)
+{
+  HOST(mutex_t) storage;
+  test_thread_t waiter = {poked_waiter, 0};
+  test_thread_t pokes = {poker, 0};
+  uint64_t worst = 0U;
+  uint64_t t0;
+  int deleted = 0;
+  int round;
+
+  printf("R35 a short hold doesn't swallow a timed waiter's wake-up\n");
+  s_poked = HOST(mutex_create_static)(&storage);
+  CHECK(s_poked == &storage);
+  for (round = 0; (round < POKE_ROUNDS) && (s_poked != NULL); round++)
+  {
+    CHECK(HOST(mutex_lock)(s_poked, RTOSAL_WAIT_FOREVER));
+    t0 = host_us();
+    s_poke_until = t0 + 60000U;
+    s_hold_until = t0 + 80000U;
+    s_poked_took = 0U;
+    s_poke_deleted = 0;
+    CHECK(thread_start(&waiter));
+    CHECK(adapter_wait(5000U)); /* the waiter is about to lock */
+    CHECK(thread_start(&pokes));
+    host_sleep_ms(20U); /* the waiter sleeps in its timed lock */
+    CHECK(HOST(mutex_unlock)(s_poked));
+    thread_join(&waiter);
+    thread_join(&pokes);
+    if (s_poked_took > worst)
+    {
+      worst = s_poked_took;
+    }
+    deleted += s_poke_deleted;
+  }
+  collect_thread_checks();
+  printf("  %d rounds: the slowest timed lock took %lu ms\n", POKE_ROUNDS,
+         (unsigned long)(worst / 1000U));
+  CHECK(worst < 1000000U); /* a swallowed wake-up holds it to its 2 s timeout */
+  CHECK(deleted == 0);
+  CHECK(HOST(mutex_delete_static)(&storage));
+}
+
 int main(void)
 {
   HOST(recursive_mutex_t) recursive_storage;
@@ -3003,6 +3096,7 @@ int main(void)
 #endif
   test_R33_contention();
   test_R34_timed_wake();
+  test_R35_short_holds();
   CHECK(test_wake_free(s_gate));
   collect_thread_checks();
   printf("%d checks, %d failures\n", s_checks, s_failures);

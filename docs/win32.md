@@ -181,7 +181,8 @@ Shared rules: [CREATING_OBJECTS.md](../CREATING_OBJECTS.md).
 - **No priority inheritance.**
 - **The timed lock:** an SRW lock has no timed acquire, so a timed lock that has to wait
   sleeps on a condition variable in the mutex, and an unlock that frees the mutex wakes one
-  such waiter, which tries again. Its deadline is on the performance counter
+  such waiter, which tries again. A refused delete holds the SRW lock for a moment, so it
+  wakes one too. Its deadline is on the performance counter
   ([Timeouts and the clocks](#timeouts-and-the-clocks)). A lock with `RTOSAL_WAIT_FOREVER`
   waits in `AcquireSRWLockExclusive()`.
 - Delete returns `false` while the mutex is held or a thread waits on it.

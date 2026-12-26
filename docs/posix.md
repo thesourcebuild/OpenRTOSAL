@@ -38,8 +38,10 @@ In a strict C99 build (`-std=c99`), a file that includes `rtosal_pthread.h` defi
 `rtosal_pthread.c` does this itself. The header includes `<pthread.h>`, `<stddef.h>` and
 `rtosal.h`.
 
-There is nothing to configure: no build-wide `RTOSAL_*` definition and no system setting.
-Every feature is declared on every POSIX build.
+There is no system setting, and every feature is declared on every POSIX build. One
+build-wide definition is optional: `RTOSAL_PTHREAD_MUTEX_CLOCKLOCK 0` makes the mutex's timed
+lock use its condition variable also where glibc has `pthread_mutex_clocklock()`
+([Mutexes](#mutexes)). It changes the mutex's storage, so every file must see it.
 
 ## What's available
 
@@ -191,8 +193,12 @@ Shared rules: [CREATING_OBJECTS.md](../CREATING_OBJECTS.md).
     timed lock that has to wait sleeps on a condition variable in the mutex, on the clock of
     [Timeouts and the clock](#timeouts-and-the-clock). An unlock that frees the mutex wakes
     one such waiter, which tries again.
+  - Some calls hold the system's lock for a moment without taking the mutex: an unlock by a
+    thread that doesn't hold it, and a delete that is refused. Each then wakes a sleeping
+    timed waiter, in case its try came in that moment.
   - `RTOSAL_PTHREAD_MUTEX_CLOCKLOCK` in `rtosal_pthread.h` is 1 for the first and 0 for the
-    second; the condition variable is part of the mutex's storage only when it is 0.
+    second; the condition variable is part of the mutex's storage only when it is 0. Define
+    it 0 for the whole build to use the second with glibc too.
 - Delete returns `false` while the mutex is held or a thread waits on it.
 
 ```c
@@ -531,6 +537,10 @@ macOS, the Win32 one on Windows. It uses objects the helpers made, and ends with
 - **R34, timed locks wake:** a 10 s timed lock must return soon after the holder unlocks at
   100 ms, not at its deadline. Then 8 threads share one mutex 5,000 times each, half with
   30 s timed locks and half waiting forever: an exact total, no failed lock, under 20 s.
+- **R35, short holds:** in 30 rounds, one thread keeps calling unlock (not the owner) and
+  delete (refused) while a 2 s timed lock waits. The timed lock must still get the mutex soon
+  after its holder frees it, and no delete may go through. 0.6.1 failed it where timed locks
+  use the condition variable: a lock then took its whole 2 s.
 
 A C++ file compiles the host header's helpers, hooks, queue wake and thread entry with no
 casts, a wake as a timer callback, the event-flag, timer and pool handles, a detached thread
@@ -542,23 +552,27 @@ cmake --build --preset desktop
 ctest --preset desktop
 ```
 
-On Linux, ctest also runs `tests/test_rtosal_mutex_cap.c`. It wraps the pthread mutex calls
-(GNU ld's `--wrap`) to give one mutex a limit of 16 recursive locks, as macOS has one of
-65,535, and checks the lock and the unlock at that limit.
+On Linux, ctest also runs two more:
+
+- `test_rtosal_threads_condvar`, the host test built with `RTOSAL_PTHREAD_MUTEX_CLOCKLOCK=0`,
+  so the timed lock on a condition variable (macOS's, and other C libraries') runs here too.
+- `tests/test_rtosal_mutex_cap.c`. It wraps the pthread mutex calls (GNU ld's `--wrap`) to
+  give one mutex a limit of 16 recursive locks, as macOS has one of 65,535, and checks the
+  lock and the unlock at that limit.
 
 On Linux, macOS or WSL the `sanitize` preset runs the host test under AddressSanitizer and
 UndefinedBehaviorSanitizer. ThreadSanitizer (on a WSL kernel with high ASLR entropy, run it
 under `setarch $(uname -m) -R` as here):
 
 ```sh
-gcc -std=c99 -g -O1 -fsanitize=thread -Isrc tests/test_rtosal_threads.c src/rtosal_pthread.c -lpthread -o tsan
+gcc -std=c99 -g -O1 -fsanitize=thread -DRTOSAL_PTHREAD_MUTEX_CLOCKLOCK=0 -Isrc tests/test_rtosal_threads.c src/rtosal_pthread.c -lpthread -o tsan
 setarch $(uname -m) -R ./tsan
 ```
 
-GCC 13's ThreadSanitizer has no interceptor for `pthread_mutex_clocklock()`. So it doesn't see
-a timed lock that waited take the mutex, and reports data races after it, in R34. They are
-false: with that call sent through `pthread_mutex_timedlock()`, which it does intercept, it
-reports none. The macOS code path doesn't use the call, and runs clean under it.
+Build it with `RTOSAL_PTHREAD_MUTEX_CLOCKLOCK=0`, as here. GCC 13's ThreadSanitizer has no
+interceptor for `pthread_mutex_clocklock()`, so without the definition it doesn't see a timed
+lock that waited take the mutex, and reports false data races after it (in R34). With that
+call sent through `pthread_mutex_timedlock()`, which it does intercept, it reports none.
 
 The macOS code path (relative waits) runs on Linux too, built with `-D__APPLE__` and
 `tests/apple_on_linux`, a stand-in for macOS's `pthread_cond_timedwait_relative_np()`

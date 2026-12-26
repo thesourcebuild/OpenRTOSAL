@@ -345,7 +345,8 @@ declares, so every file must see the same value.
 
 - FreeRTOS has two: [Build-wide definitions](docs/freertos.md#build-wide-definitions).
 - CMSIS-RTOS2 has several: [Setup](docs/cmsis.md#setup).
-- ThreadX, Zephyr, POSIX threads and Win32 have none.
+- POSIX threads has one, optional: [Setup](docs/posix.md#setup).
+- ThreadX, Zephyr and Win32 have none.
 
 ## Tests
 
@@ -360,11 +361,11 @@ cmake --build --preset desktop
 ctest --preset desktop
 ```
 
-It ends with `<n> checks, 0 failures` when it passes. On Linux, ctest also runs a second
-test, which checks the POSIX mutex at the C library's limit of recursive locks. On Linux,
-macOS or WSL, the `sanitize` preset runs both under AddressSanitizer and
-UndefinedBehaviorSanitizer. [docs/posix.md](docs/posix.md#tests) lists what the host test
-checks (R01 to R34).
+It ends with `<n> checks, 0 failures` when it passes. On Linux, ctest also runs the host test
+a second time with the POSIX mutex's other timed lock (the one macOS uses), and a test of the
+POSIX mutex at the C library's limit of recursive locks. On Linux, macOS or WSL, the
+`sanitize` preset runs them under AddressSanitizer and UndefinedBehaviorSanitizer.
+[docs/posix.md](docs/posix.md#tests) lists what the host test checks (R01 to R35).
 
 The other tests run the RTOS adapters on hosted ports of their RTOS, or only compile them. They
 are not part of the default ctest, because each needs the RTOS's sources. A run that passes ends

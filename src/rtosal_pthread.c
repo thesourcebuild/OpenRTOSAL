@@ -455,9 +455,11 @@ static bool mutex_give(rtosal_pthread_mutex_t *mutex)
         (void)pthread_mutex_unlock(&mutex->lock); /* the try's */
       }
 #if !RTOSAL_PTHREAD_MUTEX_CLOCKLOCK
-      if (held == 1U)
+      /* Free now: that was its last lock, or it was free and only the try held it, perhaps
+       * just as a timed waiter tried it. Either way a sleeping timed waiter must try again. */
+      if ((rc == 0) && (held <= 1U))
       {
-        mutex_freed(mutex); /* that was its last lock */
+        mutex_freed(mutex);
       }
 #endif
     }
@@ -556,7 +558,8 @@ bool rtosal_pthread_mutex_delete_static(rtosal_pthread_mutex_t *mutex)
   if (has_magic(mutex, RTOSAL_PTHREAD_MAGIC_MUTEX) &&
       (pthread_mutex_trylock(&mutex->lock) == 0))
   {
-    bool idle = (mutex->depth == 0U) && (mutex_waiters(mutex) == 0U);
+    bool was_free = (mutex->depth == 0U);
+    bool idle = was_free && (mutex_waiters(mutex) == 0U);
 
     if (idle)
     {
@@ -574,6 +577,12 @@ bool rtosal_pthread_mutex_delete_static(rtosal_pthread_mutex_t *mutex)
 
       done = lock_done && gate_done;
     }
+#if !RTOSAL_PTHREAD_MUTEX_CLOCKLOCK
+    else if (was_free)
+    {
+      mutex_freed(mutex); /* refused while a thread waits: the try held the free mutex */
+    }
+#endif
   }
 
   return done;

@@ -365,6 +365,10 @@ bool rtosal_win32_mutex_delete_static(rtosal_win32_mutex_t *mutex)
       done = true;
     }
     ReleaseSRWLockExclusive(&mutex->lock);
+    if (!done)
+    {
+      mutex_wake_timed(mutex); /* refused while a thread waits: the try held the free mutex */
+    }
   }
 
   return done;

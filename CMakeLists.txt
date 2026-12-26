@@ -133,6 +133,25 @@ if(RTOSAL_BUILD_TESTS)
     add_test(NAME test_rtosal_threads COMMAND test_rtosal_threads)
     set_tests_properties(test_rtosal_threads PROPERTIES TIMEOUT 120)
 
+    # On Linux the POSIX mutex's timed lock is pthread_mutex_clocklock(); this second build
+    # forces the condition variable that macOS and other C libraries use, so it runs here too.
+    if((RTOSAL_HOST_ADAPTER STREQUAL "rtosal_pthread") AND (CMAKE_SYSTEM_NAME STREQUAL "Linux"))
+      add_executable(test_rtosal_threads_condvar tests/test_rtosal_threads.c)
+      target_link_libraries(test_rtosal_threads_condvar PRIVATE rtosal_pthread)
+      target_compile_definitions(test_rtosal_threads_condvar PRIVATE
+                                 RTOSAL_PTHREAD_MUTEX_CLOCKLOCK=0)
+      set_target_properties(test_rtosal_threads_condvar PROPERTIES
+        C_STANDARD 99
+        C_STANDARD_REQUIRED ON
+        C_EXTENSIONS OFF)
+      target_compile_options(test_rtosal_threads_condvar PRIVATE -Wall -Wextra -Wpedantic
+                                                                 -Wshadow -Wconversion -Wundef
+                                                                 -Wstrict-prototypes
+                                                                 -Wmissing-prototypes -Werror)
+      add_test(NAME test_rtosal_threads_condvar COMMAND test_rtosal_threads_condvar)
+      set_tests_properties(test_rtosal_threads_condvar PROPERTIES TIMEOUT 120)
+    endif()
+
     # The POSIX mutex at the C library's cap of recursive locks, with the pthread mutex calls
     # wrapped by GNU ld's --wrap: so on Linux only.
     if((RTOSAL_HOST_ADAPTER STREQUAL "rtosal_pthread") AND (CMAKE_SYSTEM_NAME STREQUAL "Linux"))
