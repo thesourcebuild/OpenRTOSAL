@@ -200,6 +200,12 @@ Shared rules: [CREATING_OBJECTS.md](../CREATING_OBJECTS.md).
     second; the condition variable is part of the mutex's storage only when it is 0. Define
     it 0 for the whole build to use the second with glibc too.
 - Delete returns `false` while the mutex is held or a thread waits on it.
+- **Deleting right after an unlock is safe:** a thread may lock, unlock and delete the mutex,
+  and free its memory, while the unlock of the thread before it is still returning, as POSIX
+  allows for its own mutexes. With `pthread_mutex_clocklock()` the native unlock is the last
+  thing an unlock does. Without it, the unlock that frees the mutex unlocks it while it holds
+  the second mutex, and delete takes that one too. (0.6.1 and 0.6.2 took the second mutex only
+  after the unlock, where timed locks use the condition variable, and could crash there.)
 
 ```c
 static rtosal_pthread_mutex_t s_m;
@@ -541,6 +547,13 @@ macOS, the Win32 one on Windows. It uses objects the helpers made, and ends with
   delete (refused) while a 2 s timed lock waits. The timed lock must still get the mutex soon
   after its holder frees it, and no delete may go through. 0.6.1 failed it where timed locks
   use the condition variable: a lock then took its whole 2 s.
+- **R36, the last user deletes:** in 1,000 rounds one thread unlocks the mutex while another
+  waits for it. That one locks, unlocks and deletes it, then makes its memory page
+  inaccessible, so an unlock that still touched the mutex crashes. On Windows and Linux both
+  threads run on one processor, and the waiter runs the moment the release wakes it (Linux:
+  the unlocking thread is `SCHED_IDLE`; Windows: priorities). Even rounds wait forever, odd
+  ones with a timeout. 0.6.2 crashed in it on Win32 and where timed locks use the condition
+  variable.
 
 A C++ file compiles the host header's helpers, hooks, queue wake and thread entry with no
 casts, a wake as a timer callback, the event-flag, timer and pool handles, a detached thread

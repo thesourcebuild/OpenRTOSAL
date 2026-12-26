@@ -284,7 +284,15 @@ static bool flags_take(pthread_cond_t *cond, pthread_mutex_t *mutex, uint32_t *v
  * one waits. Without pthread_mutex_clocklock(), a timed lock sleeps on a condition variable
  * under the gate between its tries, which an unlock that frees the mutex signals. (0.6.0 built
  * the mutex from a condition variable: under contention every unlock woke a waiter that mostly
- * found the mutex taken again, many times slower.) */
+ * found the mutex taken again, many times slower.)
+ *
+ * Another thread may end the mutex, and free its memory, as soon as it has taken and released
+ * it, even while the unlock that let it go is still running, as POSIX says of its own: a mutex
+ * "can be destroyed immediately after it is unlocked". With pthread_mutex_clocklock() the
+ * native unlock is the last thing an unlock does. Without it, the unlock that frees the mutex
+ * unlocks it under the gate, and a delete takes the gate too: nothing touches the mutex after
+ * the gate's own unlock. (0.6.1 and 0.6.2 took the gate after the unlock, and could touch
+ * memory already freed.) */
 
 /* Count a thread that starts (@p start) or stops waiting for @p mutex. */
 static void mutex_waiting(rtosal_pthread_mutex_t *mutex, bool start)
@@ -335,10 +343,16 @@ static int mutex_lock_until(rtosal_pthread_mutex_t *mutex, uint64_t deadline_ns)
   return rc;
 }
 
+/* Unlock the last lock on @p mutex, held by the caller, so that it is free. */
+static void mutex_release(rtosal_pthread_mutex_t *mutex)
+{
+  (void)pthread_mutex_unlock(&mutex->lock);
+}
+
 #else
 
 /* As above, with no timed lock: under the gate the lock is tried, and between tries the
- * thread sleeps on freed (timed_wait(), so on macOS a relative wait), which mutex_freed()
+ * thread sleeps on freed (timed_wait(), so on macOS a relative wait), which mutex_release()
  * signals. The lock is tried after every wake-up, and once more after the deadline. */
 static int mutex_lock_until(rtosal_pthread_mutex_t *mutex, uint64_t deadline_ns)
 {
@@ -368,12 +382,15 @@ static int mutex_lock_until(rtosal_pthread_mutex_t *mutex, uint64_t deadline_ns)
   return rc;
 }
 
-/* After an unlock that freed @p mutex: wake a timed waiter, if one sleeps. A waiter counts
- * itself and tries the lock under the gate, so either its try finds the mutex free or this
- * finds it counted. */
-static void mutex_freed(rtosal_pthread_mutex_t *mutex)
+/* Unlock the last lock on @p mutex, held by the caller, under the gate, and wake a timed
+ * waiter if one sleeps. A timed waiter counts itself and tries the lock under the gate too, so
+ * either its try finds the mutex free or this finds it counted. */
+static void mutex_release(rtosal_pthread_mutex_t *mutex)
 {
-  if (pthread_mutex_lock(&mutex->gate) == 0)
+  bool gated = (pthread_mutex_lock(&mutex->gate) == 0);
+
+  (void)pthread_mutex_unlock(&mutex->lock);
+  if (gated)
   {
     if (mutex->timed > 0U)
     {
@@ -450,18 +467,20 @@ static bool mutex_give(rtosal_pthread_mutex_t *mutex)
         (void)pthread_mutex_unlock(&mutex->lock); /* the lock the take added */
         unlocked = true;
       }
-      if (rc == 0)
+      if ((rc == 0) && (held > 1U))
       {
-        (void)pthread_mutex_unlock(&mutex->lock); /* the try's */
+        (void)pthread_mutex_unlock(&mutex->lock); /* the try's: the owner holds it still */
       }
-#if !RTOSAL_PTHREAD_MUTEX_CLOCKLOCK
-      /* Free now: that was its last lock, or it was free and only the try held it, perhaps
-       * just as a timed waiter tried it. Either way a sleeping timed waiter must try again. */
-      if ((rc == 0) && (held <= 1U))
+      else if (rc == 0)
       {
-        mutex_freed(mutex);
+        /* The try's is the last lock: that was the owner's last, or the mutex was free and only
+         * the try held it, perhaps just as a timed waiter tried it. */
+        mutex_release(mutex);
       }
-#endif
+      else
+      {
+        /* EAGAIN: the owner holds it still. */
+      }
     }
   }
 
@@ -554,7 +573,8 @@ bool rtosal_pthread_mutex_delete_static(rtosal_pthread_mutex_t *mutex)
   bool done = false;
 
   /* The try fails while another thread holds the mutex; the caller's own lock shows as a depth
-   * above 0, or as EAGAIN at the C library's limit. */
+   * above 0, or as EAGAIN at the C library's limit. Counting the waiters takes the gate: an
+   * unlock that let the mutex go under it has left. */
   if (has_magic(mutex, RTOSAL_PTHREAD_MAGIC_MUTEX) &&
       (pthread_mutex_trylock(&mutex->lock) == 0))
   {
@@ -565,7 +585,14 @@ bool rtosal_pthread_mutex_delete_static(rtosal_pthread_mutex_t *mutex)
     {
       mutex->magic = 0U; /* later calls fail the check */
     }
-    (void)pthread_mutex_unlock(&mutex->lock);
+    if (was_free)
+    {
+      mutex_release(mutex); /* if refused: wakes a timed waiter that tried as the try held it */
+    }
+    else
+    {
+      (void)pthread_mutex_unlock(&mutex->lock); /* the caller holds it still */
+    }
     if (idle)
     {
       bool lock_done = (pthread_mutex_destroy(&mutex->lock) == 0);
@@ -577,12 +604,6 @@ bool rtosal_pthread_mutex_delete_static(rtosal_pthread_mutex_t *mutex)
 
       done = lock_done && gate_done;
     }
-#if !RTOSAL_PTHREAD_MUTEX_CLOCKLOCK
-    else if (was_free)
-    {
-      mutex_freed(mutex); /* refused while a thread waits: the try held the free mutex */
-    }
-#endif
   }
 
   return done;

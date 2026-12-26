@@ -365,7 +365,7 @@ It ends with `<n> checks, 0 failures` when it passes. On Linux, ctest also runs 
 a second time with the POSIX mutex's other timed lock (the one macOS uses), and a test of the
 POSIX mutex at the C library's limit of recursive locks. On Linux, macOS or WSL, the
 `sanitize` preset runs them under AddressSanitizer and UndefinedBehaviorSanitizer.
-[docs/posix.md](docs/posix.md#tests) lists what the host test checks (R01 to R35).
+[docs/posix.md](docs/posix.md#tests) lists what the host test checks (R01 to R36).
 
 The other tests run the RTOS adapters on hosted ports of their RTOS, or only compile them. They
 are not part of the default ctest, because each needs the RTOS's sources. A run that passes ends

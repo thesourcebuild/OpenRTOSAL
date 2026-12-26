@@ -19,8 +19,8 @@
 
 #define RTOSAL_VERSION_MAJOR 0
 #define RTOSAL_VERSION_MINOR 6
-#define RTOSAL_VERSION_PATCH 2
-#define RTOSAL_VERSION "0.6.2"
+#define RTOSAL_VERSION_PATCH 3
+#define RTOSAL_VERSION "0.6.3"
 
 /** Timeout for calls that wait (not rtosal_<rtos>_wait()): return at once. */
 #define RTOSAL_NO_WAIT 0U

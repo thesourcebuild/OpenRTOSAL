@@ -87,6 +87,11 @@
  * R35 a short hold doesn't swallow a timed waiter's wake-up: in 30 rounds, while one thread
  *     keeps calling unlock (not the owner) and delete (refused), a 2 s timed lock still gets
  *     the mutex soon after the holder frees it; no delete goes through.
+ * R36 the last user may end the mutex as soon as it has it: in 1000 rounds one thread unlocks
+ *     the mutex while another waits for it; that one locks, unlocks and deletes it, then makes
+ *     its page inaccessible, so an unlock that still touched the mutex crashes. On Windows and
+ *     Linux both threads run on one processor and the waiter preempts the unlocking thread as
+ *     its release wakes it. Even rounds wait forever, odd ones with a timeout.
  *
  * R01-R07 run on objects the helpers made; R01 runs a second time on a mutex from the heap.
  * Threads other than the main one never call CHECK: they record their checks under the
@@ -95,6 +100,9 @@
  * SPDX-License-Identifier: MIT
  */
 
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE 1 /* sched_setaffinity(), sched_getcpu() and SCHED_IDLE, R36 */
+#endif
 #if !defined(_WIN32)
 #define _POSIX_C_SOURCE 200809L /* clock_gettime(), nanosleep(), posix_memalign() in C99 */
 #endif
@@ -110,7 +118,9 @@
 #else
 #include <limits.h>
 #include <pthread.h>
+#include <sched.h>
 #include <stdlib.h>
+#include <sys/mman.h> /* mprotect(), R36 */
 #include <time.h>
 #include <unistd.h>
 #include "rtosal_pthread.h"
@@ -3044,11 +3054,286 @@ static void test_R35_short_holds(void)
   CHECK(HOST(mutex_delete_static)(&storage));
 }
 
+/* ------------------------------------------------------------------------------------- */
+/*  R36: the last user may end the mutex as soon as it has it                             */
+/* ------------------------------------------------------------------------------------- */
+
+#define LAST_USER_ROUNDS 1000
+
+static HOST(mutex_t) *s_last;    /* this round's mutex, alone in s_last_page */
+static void *s_last_page;
+static uintptr_t s_last_cpu;     /* the processor both threads run on; 0 for none */
+static bool s_last_timed;        /* this round the last user locks with a timeout */
+static test_wake_t s_last_ready; /* the last user runs where and as it should */
+static test_wake_t s_last_go;    /* the first user holds the mutex */
+static int s_last_unplaced;      /* threads that couldn't take their processor or priority */
+static int s_last_broken;        /* rounds a thread gave up on: no more rounds after one */
+
+#if defined(_WIN32)
+/* A page of its own, open (read and write) or closed (any touch faults). */
+static void *page_new(void)
+{
+  return VirtualAlloc(NULL, sizeof(HOST(mutex_t)), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+}
+
+static bool page_open(void *page, bool open)
+{
+  DWORD was = 0U;
+
+  return VirtualProtect(page, sizeof(HOST(mutex_t)), open ? PAGE_READWRITE : PAGE_NOACCESS,
+                        &was) != FALSE;
+}
+
+static void page_free(void *page)
+{
+  (void)VirtualFree(page, 0U, MEM_RELEASE);
+}
+
+/* The processor the caller runs on now, if the process may use it (so two tests run side by
+ * side seldom pick the same one), else the lowest it may use; as an affinity mask. */
+static uintptr_t one_cpu(void)
+{
+  DWORD_PTR process = 0U;
+  DWORD_PTR system = 0U;
+  DWORD here = GetCurrentProcessorNumber();
+  uintptr_t cpu = 0U;
+
+  if (GetProcessAffinityMask(GetCurrentProcess(), &process, &system) != FALSE)
+  {
+    cpu = (uintptr_t)(process & (~process + 1U)); /* its lowest bit */
+    if ((here < (sizeof(DWORD_PTR) * 8U)) && ((process & ((DWORD_PTR)1U << here)) != 0U))
+    {
+      cpu = (uintptr_t)((DWORD_PTR)1U << here);
+    }
+  }
+  return cpu;
+}
+
+/* Run the caller on @p cpu only, above normal priority or at it, without the system's
+ * temporary boosts: true if all of it took. Normal, not lower, for the one below, so that
+ * other work on that processor shares it instead of starving it. */
+static bool run_on_cpu(uintptr_t cpu, bool above)
+{
+  HANDLE self = GetCurrentThread();
+
+  return (cpu != 0U) && (SetThreadAffinityMask(self, (DWORD_PTR)cpu) != 0U) &&
+         (SetThreadPriorityBoost(self, TRUE) != FALSE) &&
+         (SetThreadPriority(self, above ? THREAD_PRIORITY_HIGHEST : THREAD_PRIORITY_NORMAL) !=
+          FALSE);
+}
+#else
+static size_t page_bytes(void)
+{
+  long bytes = sysconf(_SC_PAGESIZE);
+
+  return (bytes > 0) ? (size_t)bytes : 4096U;
+}
+
+/* A page of its own, open (read and write) or closed (any touch faults). */
+static void *page_new(void)
+{
+  void *page = NULL;
+
+  return (posix_memalign(&page, page_bytes(), page_bytes()) == 0) ? page : NULL;
+}
+
+static bool page_open(void *page, bool open)
+{
+  return mprotect(page, page_bytes(), open ? (PROT_READ | PROT_WRITE) : PROT_NONE) == 0;
+}
+
+static void page_free(void *page)
+{
+  (void)page_open(page, true);
+  free(page);
+}
+
+#if defined(__linux__)
+/* The processor the caller runs on now, if the process may use it (so two tests run side by
+ * side seldom pick the same one), else the lowest it may use; plus 1. */
+static uintptr_t one_cpu(void)
+{
+  cpu_set_t set;
+  int here = sched_getcpu();
+  size_t cpu;
+  uintptr_t found = 0U;
+
+  CPU_ZERO(&set);
+  if (sched_getaffinity(0, sizeof(set), &set) == 0)
+  {
+    if ((here >= 0) && ((size_t)here < (size_t)CPU_SETSIZE) && CPU_ISSET((size_t)here, &set))
+    {
+      found = (uintptr_t)here + 1U;
+    }
+    for (cpu = 0U; (cpu < (size_t)CPU_SETSIZE) && (found == 0U); cpu++)
+    {
+      if (CPU_ISSET(cpu, &set))
+      {
+        found = (uintptr_t)cpu + 1U;
+      }
+    }
+  }
+  return found;
+}
+
+/* Run the caller on @p cpu only; below normal as SCHED_IDLE, which a thread of any other
+ * policy that wakes on that processor preempts at once. True if all of it took. */
+static bool run_on_cpu(uintptr_t cpu, bool above)
+{
+  cpu_set_t set;
+  struct sched_param param;
+  bool done = false;
+
+  if (cpu != 0U)
+  {
+    CPU_ZERO(&set);
+    CPU_SET((size_t)(cpu - 1U), &set);
+    (void)memset(&param, 0, sizeof(param));
+    done = (sched_setaffinity(0, sizeof(set), &set) == 0) &&
+           (above || (pthread_setschedparam(pthread_self(), SCHED_IDLE, &param) == 0));
+  }
+  return done;
+}
+#else
+/* Elsewhere (macOS) the threads run where the system puts them. */
+static uintptr_t one_cpu(void)
+{
+  return 0U;
+}
+
+static bool run_on_cpu(uintptr_t cpu, bool above)
+{
+  (void)cpu;
+  (void)above;
+  return false;
+}
+#endif
+#endif
+
+static void last_count(int *count)
+{
+  test_lock();
+  (*count)++;
+  test_unlock();
+}
+
+/* Locks the mutex, lets the last user wait for it, then unlocks it. */
+static void first_user(void)
+{
+  bool ready;
+  bool locked = false;
+
+  if (!run_on_cpu(s_last_cpu, false))
+  {
+    last_count(&s_last_unplaced);
+  }
+  ready = test_wake_wait(s_last_ready, 5000U);
+  TCHECK(ready);
+  if (ready)
+  {
+    locked = HOST(mutex_lock)(s_last, RTOSAL_NO_WAIT);
+    TCHECK(locked);
+  }
+  if (locked)
+  {
+    test_wake_give(s_last_go);          /* placed: the last user runs now, until it waits */
+    TCHECK(HOST(mutex_unlock)(s_last)); /* and again from the release, before this returns */
+  }
+  else
+  {
+    last_count(&s_last_broken); /* no go: the last user gives up too */
+  }
+}
+
+/* Waits for the mutex; then, its last user, unlocks it, ends it and closes its page. Without
+ * the go it leaves the mutex alone: the first user may not hold it yet. */
+static void last_user(void)
+{
+  bool go;
+
+  if (!run_on_cpu(s_last_cpu, true))
+  {
+    last_count(&s_last_unplaced);
+  }
+  test_wake_give(s_last_ready);
+  go = test_wake_wait(s_last_go, 5000U);
+  TCHECK(go);
+  if (go)
+  {
+    TCHECK(HOST(mutex_lock)(s_last, s_last_timed ? 10000U : RTOSAL_WAIT_FOREVER));
+    TCHECK(HOST(mutex_unlock)(s_last));
+    TCHECK(HOST(mutex_delete_static)(s_last));
+    TCHECK(page_open(s_last_page, false)); /* from here, a touch of the mutex faults */
+  }
+  else
+  {
+    last_count(&s_last_broken);
+  }
+}
+
+/* POSIX: a mutex "can be destroyed immediately after it is unlocked" (pthread_mutex_destroy()'s
+ * rationale). So a thread may end and free the mutex as soon as it has locked and unlocked it,
+ * even while the thread that unlocked it before is still in its unlock call, and no call may
+ * touch the mutex once it has let it go; here such a touch crashes. Placed on one processor,
+ * the waiter runs the moment the release wakes it, so a touch after the release crashes in
+ * the first round. */
+static void test_R36_last_user(void)
+{
+  test_thread_t first = {first_user, 0};
+  test_thread_t last = {last_user, 0};
+  bool started = true;
+  int round;
+
+  printf("R36 the last user may end the mutex as soon as it has it\n");
+  s_last_page = page_new();
+  s_last_ready = test_wake_new();
+  s_last_go = test_wake_new();
+  s_last_cpu = one_cpu();
+  s_last_unplaced = 0;
+  s_last_broken = 0;
+  CHECK((s_last_page != NULL) && (s_last_ready != NULL) && (s_last_go != NULL));
+  for (round = 0; (round < LAST_USER_ROUNDS) && started && (s_last_broken == 0) &&
+                  (s_last_page != NULL) && (s_last_ready != NULL) && (s_last_go != NULL);
+       round++)
+  {
+    CHECK(page_open(s_last_page, true));
+    s_last = HOST(mutex_create_static)((HOST(mutex_t) *)s_last_page);
+    CHECK(s_last != NULL);
+    s_last_timed = ((round % 2) != 0);
+    started = thread_start(&first);
+    if (started)
+    {
+      started = thread_start(&last);
+      if (!started)
+      {
+        test_wake_give(s_last_ready); /* the first user goes on alone */
+      }
+      thread_join(&first);
+    }
+    if (started)
+    {
+      thread_join(&last);
+    }
+    CHECK(started);
+  }
+  collect_thread_checks();
+  printf("  %d rounds, %s\n", round,
+         (s_last_unplaced == 0) ? "both threads on one processor, the waiter above"
+                                : "the threads where the system put them");
+  if (s_last_page != NULL)
+  {
+    page_free(s_last_page);
+  }
+  CHECK((s_last_ready == NULL) || test_wake_free(s_last_ready));
+  CHECK((s_last_go == NULL) || test_wake_free(s_last_go));
+}
+
 int main(void)
 {
   HOST(recursive_mutex_t) recursive_storage;
   void *heap_lock;
 
+  (void)setvbuf(stdout, NULL, _IONBF, 0U); /* a crash still shows the test it reached */
   printf("OpenRTOSAL threaded tests (%s)\n", RTOSAL_VERSION);
   s_gate = test_wake_new();
   if (!create_wake() || (s_gate == NULL))
@@ -3097,6 +3382,7 @@ int main(void)
   test_R33_contention();
   test_R34_timed_wake();
   test_R35_short_holds();
+  test_R36_last_user();
   CHECK(test_wake_free(s_gate));
   collect_thread_checks();
   printf("%d checks, %d failures\n", s_checks, s_failures);

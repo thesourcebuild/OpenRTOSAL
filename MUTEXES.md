@@ -145,6 +145,9 @@ types are the same structure.
   the system's own limit), and each lock needs its own unlock.
 - An unlock by a thread that doesn't hold the mutex returns `false`.
 - The delete returns `false` while the mutex is held or a thread waits on it.
+- A thread may delete the mutex, and free its memory, as soon as it has locked and unlocked
+  it, even while the unlock of the thread before it is still returning. POSIX allows the same
+  with its own mutexes.
 - There is no priority inheritance.
 
 ## Ending a mutex

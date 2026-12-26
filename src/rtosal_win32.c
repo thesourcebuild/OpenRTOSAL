@@ -184,19 +184,28 @@ static bool flags_take(PCONDITION_VARIABLE cond, PSRWLOCK lock, uint32_t *value,
  * whether it holds the mutex. Only the owner uses the count of its locks (depth). An SRW lock
  * has no timed acquire, so a timed lock sleeps on a condition variable between its tries,
  * which an unlock wakes. (0.6.0 guarded an owner field with the SRW lock and woke a waiter on
- * every unlock, which then had to take the SRW lock again: slower under contention.) */
+ * every unlock, which then had to take the SRW lock again: slower under contention.)
+ *
+ * Another thread may end the mutex, and free its memory, as soon as it has taken and released
+ * it, even while the unlock that let it go is still running (as POSIX says of its own: a mutex
+ * "can be destroyed immediately after it is unlocked"). So the unlock that frees the mutex
+ * releases the SRW lock while it holds a second one (gate), and a delete takes the gate too:
+ * nothing touches the mutex after the gate's own release. Unlocks take the gate shared, so they
+ * don't keep each other out; a timed waiter and a delete take it exclusive. (0.6.1 and 0.6.2
+ * looked for a timed waiter after the release, and could read memory already freed.) */
 
-/* After an unlock that freed @p mutex: wake a timed waiter, if one sleeps. The interlocked
- * read is a full barrier after the release; a timed waiter counts itself with another one
- * before it tries the lock, so either it finds the mutex free or this read finds it. */
-static void mutex_wake_timed(rtosal_win32_mutex_t *mutex)
+/* Release @p mutex's SRW lock, which the caller holds, and wake a timed waiter if one sleeps.
+ * A timed waiter counts itself and tries the lock holding the gate exclusive, so either its try
+ * finds the lock free or this finds it counted. */
+static void mutex_release(rtosal_win32_mutex_t *mutex)
 {
-  if (InterlockedCompareExchange(&mutex->timed, 0, 0) > 0)
+  AcquireSRWLockShared(&mutex->gate);
+  ReleaseSRWLockExclusive(&mutex->lock);
+  if (mutex->timed > 0U)
   {
-    AcquireSRWLockExclusive(&mutex->gate); /* the waiter sleeps, or hasn't tried yet */
     WakeConditionVariable(&mutex->freed);
-    ReleaseSRWLockExclusive(&mutex->gate);
   }
+  ReleaseSRWLockShared(&mutex->gate);
 }
 
 /* Take @p mutex's SRW lock, waiting up to @p ms (neither RTOSAL_NO_WAIT nor
@@ -209,7 +218,7 @@ static bool mutex_lock_until(rtosal_win32_mutex_t *mutex, uint32_t ms)
   bool waiting = true;
 
   AcquireSRWLockExclusive(&mutex->gate);
-  (void)InterlockedIncrement(&mutex->timed); /* before the first try: see mutex_wake_timed() */
+  mutex->timed++; /* before the first try: see mutex_release() */
   while (!locked && waiting)
   {
     locked = (TryAcquireSRWLockExclusive(&mutex->lock) != FALSE);
@@ -228,7 +237,7 @@ static bool mutex_lock_until(rtosal_win32_mutex_t *mutex, uint32_t ms)
       }
     }
   }
-  (void)InterlockedDecrement(&mutex->timed);
+  mutex->timed--;
   ReleaseSRWLockExclusive(&mutex->gate);
 
   return locked;
@@ -296,8 +305,7 @@ static bool mutex_give(rtosal_win32_mutex_t *mutex)
     if (mutex->depth == 0U)
     {
       mutex->owner = 0;
-      ReleaseSRWLockExclusive(&mutex->lock);
-      mutex_wake_timed(mutex);
+      mutex_release(mutex);
     }
     unlocked = true;
   }
@@ -359,16 +367,19 @@ bool rtosal_win32_mutex_delete_static(rtosal_win32_mutex_t *mutex)
   if (has_magic(mutex, RTOSAL_WIN32_MAGIC_MUTEX) &&
       (TryAcquireSRWLockExclusive(&mutex->lock) != FALSE))
   {
+    AcquireSRWLockExclusive(&mutex->gate); /* every unlock that released under it has left */
     if (InterlockedCompareExchange(&mutex->waiters, 0, 0) == 0)
     {
       mutex->magic = 0U; /* later calls fail the check; SRW locks need nothing to end */
       done = true;
     }
     ReleaseSRWLockExclusive(&mutex->lock);
-    if (!done)
+    if (mutex->timed > 0U)
     {
-      mutex_wake_timed(mutex); /* refused while a thread waits: the try held the free mutex */
+      /* Refused: the try held the free mutex, perhaps just as a timed waiter tried it. */
+      WakeConditionVariable(&mutex->freed);
     }
+    ReleaseSRWLockExclusive(&mutex->gate);
   }
 
   return done;

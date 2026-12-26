@@ -187,6 +187,11 @@ Shared rules: [CREATING_OBJECTS.md](../CREATING_OBJECTS.md).
   waits in `AcquireSRWLockExclusive()`.
 - Delete returns `false` while the mutex is held or a thread waits on it.
   The mutex counts its waiting threads for that.
+- **Deleting right after an unlock is safe:** a thread may lock, unlock and delete the mutex,
+  and free its memory, while the unlock of the thread before it is still returning. For that,
+  the unlock that frees the mutex releases the SRW lock while it holds a second SRW lock in
+  the mutex, in shared mode, and delete takes that one too. It costs about 15 ns per unlock.
+  (0.6.1 and 0.6.2 read the mutex after releasing it, and could crash there.)
 
 ```c
 static rtosal_win32_mutex_t s_m;

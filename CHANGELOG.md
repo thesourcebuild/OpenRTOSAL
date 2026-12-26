@@ -3,6 +3,49 @@
 OpenRTOSAL's versions, newest first. From 0.4.0 on, each version has an **Upgrading** list:
 what can break, and how to fix it.
 
+## 0.6.3
+
+One fix to the host mutexes, found by OpenFFTP_Lwip: an unlock could read the mutex after
+another thread had already deleted it and freed its memory.
+
+### Fixed
+
+- **An unlock could touch a mutex that was already freed.** Thread A unlocks the mutex.
+  Thread B then takes it, unlocks it, deletes it and frees its memory while A's unlock call is
+  still running. A then read the mutex to look for a sleeping timed waiter. POSIX says its own
+  mutex "can be destroyed immediately after it is unlocked", so OpenRTOSAL's must allow this
+  too. It affected Win32, and POSIX threads without `pthread_mutex_clocklock()` (macOS, older
+  glibc, other C libraries). OpenFFTP_Lwip's test crashed after about 100,000 rounds on Win32
+  and 29,000 on the macOS code path; on that path a delete could also return `false`.
+  - Now the unlock that frees the mutex releases the system's lock while it holds the mutex's
+    second lock (the gate), and delete takes the gate too. Nothing touches the mutex after the
+    gate is let go.
+  - A refused delete releases the same way, so it is safe too.
+  - POSIX threads with glibc 2.30 or later didn't have the fault, and don't change.
+- **Cost on Win32:** the unlock takes the gate in shared mode, so unlocks don't keep each other
+  out (only a timed lock or a delete waiting for the gate holds them up). A lock and unlock
+  nobody else wants went from about 38 to 54 ns. 8 threads sharing one mutex 200,000 times
+  each went from about 210 to 245 ms (with the gate exclusive, as first tried, about 320 ms).
+
+### Upgrading
+
+- **Win32: the mutex's storage changed.** `timed` in `rtosal_win32_mutex_t` is now a
+  `uint32_t` guarded by the gate. Rebuild everything that includes `rtosal_win32.h`.
+- **The version is 0.6.3** (`version`, `RTOSAL_VERSION` in `rtosal.h`).
+
+### Tested
+
+- **New check, R36:** in 1,000 rounds one thread unlocks the mutex while another waits for
+  it. That one locks, unlocks and deletes it, then makes its memory page inaccessible. On
+  Windows and Linux both threads run on one processor and the waiter runs the moment the
+  release wakes it. 0.6.2 crashed in the first round on Win32 and on the condition-variable
+  build. Now 100,000 rounds pass on Win32, and on Linux with glibc, the condition-variable
+  build, and that build under AddressSanitizer.
+- **The host test's output is unbuffered,** so a test that crashes still shows where.
+- **Run:** the host tests on Linux (the `desktop` and `sanitize` presets; ThreadSanitizer on
+  the condition-variable build, with no reports), MinGW and MSVC; arm64 Linux under QEMU.
+- **Not run:** macOS itself, C libraries other than glibc, and 32-bit Windows.
+
 ## 0.6.2
 
 One fix to 0.6.1's host mutexes, found in review: a timed lock could miss its wake-up.

@@ -70,7 +70,9 @@ typedef struct
 {
   uint32_t magic;        /* first: the check that this is a live mutex */
   pthread_mutex_t lock;  /* the mutex itself: native, recursive */
-  pthread_mutex_t gate;  /* guards the counts of waiters (held only briefly) */
+  pthread_mutex_t gate;  /* guards the counts of waiters (held only briefly); without
+                            clocklock, also held by the unlock that frees the mutex while it
+                            releases lock */
 #if !RTOSAL_PTHREAD_MUTEX_CLOCKLOCK
   pthread_cond_t freed;  /* wakes a timed waiter when the mutex becomes free */
   uint32_t timed;        /* under gate: of the waiters, those in a timed wait */

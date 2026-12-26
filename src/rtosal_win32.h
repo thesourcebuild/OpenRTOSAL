@@ -59,11 +59,12 @@ typedef struct
 {
   uint32_t magic;             /* first: the check that this is a live mutex */
   SRWLOCK lock;               /* the mutex itself, held by its owner */
-  SRWLOCK gate;               /* held by a timed waiter between its tries */
+  SRWLOCK gate;               /* exclusive: a timed waiter's tries, a delete; shared: the
+                                 unlock that frees the mutex, while it releases lock */
   CONDITION_VARIABLE freed;   /* wakes a timed waiter when the mutex becomes free */
   volatile LONG owner;        /* the owner's thread id, 0 when free; set by the owner */
   volatile LONG waiters;      /* threads waiting for the mutex (Interlocked) */
-  volatile LONG timed;        /* of them, those in a timed wait (Interlocked) */
+  uint32_t timed;             /* under gate: of the waiters, those in a timed wait */
   uint32_t depth;             /* the owner's locks; only the owner uses it */
   bool recursive;
 } rtosal_win32_mutex_t;
